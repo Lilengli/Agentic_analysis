@@ -205,7 +205,7 @@ def main():
 
             for mode, kc, vc, bt in (
                 ('sequential', k_seq, v_seq, t_seq),
-                ('random', k_rand, v_rand, t_rand),
+                ('random_aic_direct', k_rand, v_rand, t_rand),
             ):
                 kc_npu, vc_npu, bt_npu = kc.to(device), vc.to(device), bt.to(device)
 
@@ -234,19 +234,95 @@ def main():
 
                 entry['results'][mode] = res
                 print(
-                    f'  {mode:10s}',
+                    f'  {mode:18s}',
                     {k: v for k, v in res.items() if not k.endswith('_samples_us')},
                     flush=True,
                 )
+
+                if mode == 'random_aic_direct':
+                    flat_idx = bt_npu.reshape(-1).to(torch.int64)
+
+                    def aiv_gather_pack():
+                        # AIV gathers scattered physical blocks into contiguous BNSD [B, N_kv, seq_kv, D]
+                        kd = (
+                            kc_npu.index_select(0, flat_idx)
+                            .reshape(args.batch, args.seq_kv // bs, args.num_kv_heads, bs, args.head_dim)
+                            .permute(0, 2, 1, 3, 4)
+                            .contiguous()
+                            .reshape(args.batch, args.num_kv_heads, args.seq_kv, args.head_dim)
+                        )
+                        vd = (
+                            vc_npu.index_select(0, flat_idx)
+                            .reshape(args.batch, args.seq_kv // bs, args.num_kv_heads, bs, args.head_dim)
+                            .permute(0, 2, 1, 3, 4)
+                            .contiguous()
+                            .reshape(args.batch, args.num_kv_heads, args.seq_kv, args.head_dim)
+                        )
+                        return kd, vd
+
+                    def staged_call():
+                        kd, vd = aiv_gather_pack()
+                        return torch_npu.npu_fused_infer_attention_score(
+                            q_npu,
+                            kd,
+                            vd,
+                            num_heads=args.num_heads,
+                            num_key_value_heads=args.num_kv_heads,
+                            input_layout='BNSD',
+                            scale=scale,
+                            actual_seq_lengths_kv=actual_seq_kv,
+                        )[0]
+
+                    staged_res = {}
+                    try:
+                        out_staged = staged_call()
+                        staged_res.update(check(torch, out_staged, reference))
+                        if staged_res['correct']:
+                            staged_res.update(benchmark(torch, staged_call, args.warmup, args.repeat))
+                            gather_only = benchmark(torch, aiv_gather_pack, args.warmup, args.repeat)
+                            kd_fixed, vd_fixed = aiv_gather_pack()
+                            dense_only = benchmark(
+                                torch,
+                                lambda: torch_npu.npu_fused_infer_attention_score(
+                                    q_npu,
+                                    kd_fixed,
+                                    vd_fixed,
+                                    num_heads=args.num_heads,
+                                    num_key_value_heads=args.num_kv_heads,
+                                    input_layout='BNSD',
+                                    scale=scale,
+                                    actual_seq_lengths_kv=actual_seq_kv,
+                                )[0],
+                                args.warmup,
+                                args.repeat,
+                            )
+                            staged_res['aiv_gather_only_us'] = gather_only['event_median_us']
+                            staged_res['aic_dense_only_us'] = dense_only['event_median_us']
+                            del kd_fixed, vd_fixed
+                    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                        staged_res.update(status='failed', error=f'{type(exc).__name__}: {exc}')
+
+                    entry['results']['random_aiv_staged'] = staged_res
+                    print(
+                        f'  {"random_aiv_staged":18s}',
+                        {k: v for k, v in staged_res.items() if not k.endswith('_samples_us')},
+                        flush=True,
+                    )
+
                 del kc_npu, vc_npu, bt_npu
                 torch.npu.empty_cache()
 
             seq_us = entry['results'].get('sequential', {}).get('event_median_us')
-            rand_us = entry['results'].get('random', {}).get('event_median_us')
-            if seq_us and rand_us:
+            rand_us = entry['results'].get('random_aic_direct', {}).get('event_median_us')
+            staged_us = entry['results'].get('random_aiv_staged', {}).get('event_median_us')
+            gather_us = entry['results'].get('random_aiv_staged', {}).get('aiv_gather_only_us')
+            dense_us = entry['results'].get('random_aiv_staged', {}).get('aic_dense_only_us')
+            if seq_us and rand_us and staged_us:
                 line = (
-                    f'block_size={bs:>3d}  chunk={chunk_bytes_kv_single:>7d} B  '
-                    f'sequential={seq_us:.2f} us  random={rand_us:.2f} us  rand/seq={rand_us / seq_us:.3f}x'
+                    f'bs={bs:>3d}  chunk/head={bs * args.head_dim * elem_bytes:>6d} B  '
+                    f'seq_aic={seq_us:.2f} us  rand_aic={rand_us:.2f} us  '
+                    f'aiv_staged={staged_us:.2f} us (gather={gather_us:.2f} + dense={dense_us:.2f})  '
+                    f'staged/rand_aic={staged_us / rand_us:.3f}x'
                 )
                 print('  ' + line, flush=True)
                 summaries.append(line)
