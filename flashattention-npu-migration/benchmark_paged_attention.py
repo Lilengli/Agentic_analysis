@@ -24,16 +24,20 @@ def build_inputs(torch, batch, seq_kv, num_heads, num_kv_heads, head_dim, block_
     total_used_blocks = batch * num_blocks_per_seq
     pool_blocks = total_used_blocks * pool_factor
 
-    q = torch.randn(batch, 1, num_heads, head_dim, generator=rng, dtype=dtype)
-    k_logical = torch.randn(batch, seq_kv, num_kv_heads, head_dim, generator=rng, dtype=dtype)
-    v_logical = torch.randn(batch, seq_kv, num_kv_heads, head_dim, generator=rng, dtype=dtype)
+    q = torch.randn(batch, num_heads, 1, head_dim, generator=rng, dtype=dtype)
+    k_logical = torch.randn(batch, num_kv_heads, seq_kv, head_dim, generator=rng, dtype=dtype)
+    v_logical = torch.randn(batch, num_kv_heads, seq_kv, head_dim, generator=rng, dtype=dtype)
 
-    # Sequential physical layout: logical block i -> physical block i
+    # PagedAttention BNSD cache layout: [pool_blocks, num_kv_heads, block_size, head_dim]
     seq_table = torch.arange(total_used_blocks, dtype=torch.int32).reshape(batch, num_blocks_per_seq)
-    k_cache_seq = torch.zeros(pool_blocks, block_size, num_kv_heads, head_dim, dtype=dtype)
-    v_cache_seq = torch.zeros(pool_blocks, block_size, num_kv_heads, head_dim, dtype=dtype)
-    k_blocks = k_logical.reshape(batch, num_blocks_per_seq, block_size, num_kv_heads, head_dim)
-    v_blocks = v_logical.reshape(batch, num_blocks_per_seq, block_size, num_kv_heads, head_dim)
+    k_cache_seq = torch.zeros(pool_blocks, num_kv_heads, block_size, head_dim, dtype=dtype)
+    v_cache_seq = torch.zeros(pool_blocks, num_kv_heads, block_size, head_dim, dtype=dtype)
+    k_blocks = k_logical.reshape(batch, num_kv_heads, num_blocks_per_seq, block_size, head_dim).permute(
+        0, 2, 1, 3, 4
+    )
+    v_blocks = v_logical.reshape(batch, num_kv_heads, num_blocks_per_seq, block_size, head_dim).permute(
+        0, 2, 1, 3, 4
+    )
     for b in range(batch):
         idx = seq_table[b].long()
         k_cache_seq[idx] = k_blocks[b]
@@ -43,8 +47,8 @@ def build_inputs(torch, batch, seq_kv, num_heads, num_kv_heads, head_dim, block_
     rand_table = torch.randperm(pool_blocks, generator=rng)[:total_used_blocks].to(torch.int32).reshape(
         batch, num_blocks_per_seq
     )
-    k_cache_rand = torch.zeros(pool_blocks, block_size, num_kv_heads, head_dim, dtype=dtype)
-    v_cache_rand = torch.zeros(pool_blocks, block_size, num_kv_heads, head_dim, dtype=dtype)
+    k_cache_rand = torch.zeros(pool_blocks, num_kv_heads, block_size, head_dim, dtype=dtype)
+    v_cache_rand = torch.zeros(pool_blocks, num_kv_heads, block_size, head_dim, dtype=dtype)
     for b in range(batch):
         idx = rand_table[b].long()
         k_cache_rand[idx] = k_blocks[b]
@@ -52,12 +56,12 @@ def build_inputs(torch, batch, seq_kv, num_heads, num_kv_heads, head_dim, block_
 
     scale = 1.0 / math.sqrt(head_dim)
     repeat_factor = num_heads // num_kv_heads
-    qf = q.float().transpose(1, 2)  # [B, H, 1, D]
-    kf = k_logical.float().transpose(1, 2).repeat_interleave(repeat_factor, dim=1)  # [B, H, S, D]
-    vf = v_logical.float().transpose(1, 2).repeat_interleave(repeat_factor, dim=1)
+    qf = q.float()  # [B, H, 1, D]
+    kf = k_logical.float().repeat_interleave(repeat_factor, dim=1)  # [B, H, S, D]
+    vf = v_logical.float().repeat_interleave(repeat_factor, dim=1)
     scores = torch.matmul(qf, kf.transpose(-1, -2)) * scale
     probs = torch.softmax(scores, dim=-1)
-    reference = torch.matmul(probs, vf).transpose(1, 2).contiguous()  # [B, 1, H, D]
+    reference = torch.matmul(probs, vf).contiguous()  # [B, H, 1, D]
 
     return (
         q,
@@ -212,7 +216,7 @@ def main():
                         vc_npu,
                         num_heads=args.num_heads,
                         num_key_value_heads=args.num_kv_heads,
-                        input_layout='BSND',
+                        input_layout='BNSD',
                         scale=scale,
                         block_table=bt_npu,
                         block_size=bs,
