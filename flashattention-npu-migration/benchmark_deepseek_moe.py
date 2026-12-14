@@ -379,8 +379,8 @@ def main():
                     out = call()
                     if op_name == 'ffn':
                         result['expert_tokens_mode'] = 'npu_tensor'
-                except TypeError:
-                    if op_name != 'ffn':
+                except (TypeError, RuntimeError) as exc:
+                    if op_name != 'ffn' or 'expert_tokens' not in str(exc):
                         raise
                     call = make_cann_call(op_name, use_host_expert_tokens=True)
                     out = call()
