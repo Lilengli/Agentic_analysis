@@ -360,8 +360,11 @@ def main():
             if prof_dir.exists():
                 prof_dir = prof_dir.with_name(f"{prof_dir.name}_{time.strftime('%Y%m%d_%H%M%S')}")
             print(f'[profile] capturing 1 layer iteration with PipeUtilization into {prof_dir} ...', flush=True)
+            aic_metrics_enum = getattr(torch_npu.profiler, 'AiCMetrics', None) or getattr(
+                torch_npu.profiler, 'AiCoreMetrics'
+            )
             exp_cfg = torch_npu.profiler._ExperimentalConfig(
-                aic_metrics=torch_npu.profiler.AiCoreMetrics.PipeUtilization,
+                aic_metrics=aic_metrics_enum.PipeUtilization,
                 profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
                 l2_cache=False,
             )
