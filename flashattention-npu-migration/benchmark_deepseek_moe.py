@@ -338,7 +338,7 @@ def main():
                     w2,
                     'swiglu',
                     expert_tokens=expert_tokens_arg,
-                    inner_precise=0,
+                    inner_precise=1,
                 )
 
             if args.combine_op == 'unpermute':
