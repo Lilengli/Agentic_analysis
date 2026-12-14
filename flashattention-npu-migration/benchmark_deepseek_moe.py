@@ -4,6 +4,7 @@ Uses built-in torch_npu operators (no custom C++ extension compilation required)
 - Optional gating: torch_npu.npu_moe_gating_top_k
 - Routing/permute: torch_npu.npu_moe_init_routing_v2
 - Expert FFN:      torch_npu.npu_grouped_matmul + torch_npu.npu_swiglu + torch_npu.npu_grouped_matmul
+                   (or fused torch_npu.npu_ffn with --ffn-op ffn / both)
 - Unpermute/merge: torch_npu.npu_moe_token_unpermute (or npu_moe_finalize_routing)
 """
 
@@ -197,6 +198,8 @@ def main():
     parser.add_argument('--k-group', type=int, default=4)
     parser.add_argument('--routed-scaling-factor', type=float, default=2.5)
     parser.add_argument('--dtype', choices=('bf16', 'fp16'), default='bf16')
+    parser.add_argument('--ffn-op', choices=('gmm', 'ffn', 'both'), default='gmm',
+                        help='gmm: grouped_matmul+swiglu+grouped_matmul; ffn: fused npu_ffn; both: A/B compare')
     parser.add_argument('--combine-op', choices=('unpermute', 'finalize'), default='unpermute')
     parser.add_argument('--include-gating', action='store_true', help='Include npu_moe_gating_top_k in timed region')
     parser.add_argument('--include-shared', action='store_true', help='Include 1 DeepSeek shared expert in timed region')
@@ -233,6 +236,7 @@ def main():
             'hidden_size': args.hidden_size,
             'intermediate_size': args.intermediate_size,
             'dtype': args.dtype,
+            'ffn_op': args.ffn_op,
             'combine_op': args.combine_op,
             'include_gating': args.include_gating,
             'include_shared': args.include_shared,
@@ -265,109 +269,151 @@ def main():
     active_num = args.num_tokens * args.topk
     row_idx_type = 1 if args.combine_op == 'unpermute' else 0
 
-    def cann_call():
-        if args.include_gating:
-            weights, ids, _ = torch_npu.npu_moe_gating_top_k(
-                x=logits,
-                k=args.topk,
-                bias=bias,
-                k_group=args.k_group,
-                group_count=args.n_group,
-                group_select_mode=1,
-                renorm=0,
-                norm_type=1,
-                routed_scaling_factor=args.routed_scaling_factor,
-            )
-            ids = ids.to(torch.int32)
-            weights = weights.to(dtype)
-        else:
-            ids = topk_ids
-            weights = topk_weights
+    def make_cann_call(ffn_op, use_host_expert_tokens=False):
+        def cann_call():
+            if args.include_gating:
+                weights, ids, _ = torch_npu.npu_moe_gating_top_k(
+                    x=logits,
+                    k=args.topk,
+                    bias=bias,
+                    k_group=args.k_group,
+                    group_count=args.n_group,
+                    group_select_mode=1,
+                    renorm=0,
+                    norm_type=1,
+                    routed_scaling_factor=args.routed_scaling_factor,
+                )
+                ids = ids.to(torch.int32)
+                weights = weights.to(dtype)
+            else:
+                ids = topk_ids
+                weights = topk_weights
 
-        expanded_x, expanded_row_idx, tokens_per_expert, _ = torch_npu.npu_moe_init_routing_v2(
-            x,
-            expert_idx=ids,
-            scale=None,
-            active_num=active_num,
-            expert_capacity=-1,
-            expert_num=args.num_experts,
-            drop_pad_mode=0,
-            expert_tokens_num_type=1,
-            expert_tokens_num_flag=True,
-            active_expert_range=[0, args.num_experts],
-            quant_mode=-1,
-            row_idx_type=row_idx_type,
-        )
-
-        gate_up = torch_npu.npu_grouped_matmul(
-            x=[expanded_x],
-            weight=[w13],
-            bias=None,
-            group_list=tokens_per_expert,
-            split_item=2,
-            group_type=0,
-            group_list_type=1,
-        )[0]
-
-        act = torch_npu.npu_swiglu(gate_up, dim=-1)
-
-        down = torch_npu.npu_grouped_matmul(
-            x=[act],
-            weight=[w2],
-            bias=None,
-            group_list=tokens_per_expert,
-            split_item=2,
-            group_type=0,
-            group_list_type=1,
-        )[0]
-
-        if args.combine_op == 'unpermute':
-            out = torch_npu.npu_moe_token_unpermute(
-                permuted_tokens=down,
-                sorted_indices=expanded_row_idx,
-                probs=weights,
-            )
-        else:
-            out = torch_npu.npu_moe_finalize_routing(
-                expanded_permuted_rows=down,
-                skip1=None,
-                skip2=None,
-                bias=None,
-                scales=weights,
-                expanded_src_to_dst_row=expanded_row_idx,
-                export_for_source_row=ids,
+            expanded_x, expanded_row_idx, tokens_per_expert, _ = torch_npu.npu_moe_init_routing_v2(
+                x,
+                expert_idx=ids,
+                scale=None,
+                active_num=active_num,
+                expert_capacity=-1,
+                expert_num=args.num_experts,
                 drop_pad_mode=0,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[0, args.num_experts],
+                quant_mode=-1,
+                row_idx_type=row_idx_type,
             )
 
-        if args.include_shared:
-            s_gate_up = torch.matmul(x, shared_w13)
-            s_act = torch_npu.npu_swiglu(s_gate_up, dim=-1)
-            out = out + torch.matmul(s_act, shared_w2)
+            if ffn_op == 'gmm':
+                gate_up = torch_npu.npu_grouped_matmul(
+                    x=[expanded_x],
+                    weight=[w13],
+                    bias=None,
+                    group_list=tokens_per_expert,
+                    split_item=2,
+                    group_type=0,
+                    group_list_type=1,
+                )[0]
 
-        return out
+                act = torch_npu.npu_swiglu(gate_up, dim=-1)
 
+                down = torch_npu.npu_grouped_matmul(
+                    x=[act],
+                    weight=[w2],
+                    bias=None,
+                    group_list=tokens_per_expert,
+                    split_item=2,
+                    group_type=0,
+                    group_list_type=1,
+                )[0]
+            else:
+                expert_tokens_arg = (
+                    tokens_per_expert.cpu().tolist()
+                    if use_host_expert_tokens
+                    else tokens_per_expert.to(torch.int64)
+                )
+                down = torch_npu.npu_ffn(
+                    expanded_x,
+                    w13,
+                    w2,
+                    'swiglu',
+                    expert_tokens=expert_tokens_arg,
+                    inner_precise=0,
+                )
+
+            if args.combine_op == 'unpermute':
+                out = torch_npu.npu_moe_token_unpermute(
+                    permuted_tokens=down,
+                    sorted_indices=expanded_row_idx,
+                    probs=weights,
+                )
+            else:
+                out = torch_npu.npu_moe_finalize_routing(
+                    expanded_permuted_rows=down,
+                    skip1=None,
+                    skip2=None,
+                    bias=None,
+                    scales=weights,
+                    expanded_src_to_dst_row=expanded_row_idx,
+                    export_for_source_row=ids,
+                    drop_pad_mode=0,
+                )
+
+            if args.include_shared:
+                s_gate_up = torch.matmul(x, shared_w13)
+                s_act = torch_npu.npu_swiglu(s_gate_up, dim=-1)
+                out = out + torch.matmul(s_act, shared_w2)
+
+            return out
+
+        return cann_call
+
+    ffn_ops = ('gmm', 'ffn') if args.ffn_op == 'both' else (args.ffn_op,)
     with torch.inference_mode():
-        print('[cann] first call and CPU FP32 check', flush=True)
-        result = {}
-        try:
-            result.update(check(torch, cann_call(), reference))
-            if result['correct']:
-                result.update(benchmark(torch, cann_call, args.warmup, args.repeat))
-        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            result.update(status='failed', error=f'{type(exc).__name__}: {exc}')
-
-        if args.profile_dir and result.get('correct') and 'error' not in result:
+        for op_name in ffn_ops:
+            print(f'[{op_name}] first call and CPU FP32 check', flush=True)
+            result = {}
+            call = make_cann_call(op_name, use_host_expert_tokens=False)
             try:
-                result['profile_csv'] = profile_once(torch_npu.profiler, torch, cann_call, args.profile_dir / 'cann')
-            except (AttributeError, RuntimeError) as exc:
-                result['profile_error'] = str(exc)
+                try:
+                    out = call()
+                    if op_name == 'ffn':
+                        result['expert_tokens_mode'] = 'npu_tensor'
+                except TypeError:
+                    if op_name != 'ffn':
+                        raise
+                    call = make_cann_call(op_name, use_host_expert_tokens=True)
+                    out = call()
+                    result['expert_tokens_mode'] = 'host_list'
+                result.update(check(torch, out, reference))
+                if result['correct']:
+                    result.update(benchmark(torch, call, args.warmup, args.repeat))
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                result.update(status='failed', error=f'{type(exc).__name__}: {exc}')
 
-        report['results']['cann'] = result
-        print('cann', {k: v for k, v in result.items() if not k.endswith('_samples_us')}, flush=True)
-        args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+            if args.profile_dir and result.get('correct') and 'error' not in result:
+                try:
+                    result['profile_csv'] = profile_once(
+                        torch_npu.profiler, torch, call, args.profile_dir / op_name
+                    )
+                except (AttributeError, RuntimeError) as exc:
+                    result['profile_error'] = str(exc)
+
+            report['results'][op_name] = result
+            print(op_name, {k: v for k, v in result.items() if not k.endswith('_samples_us')}, flush=True)
+            args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+
+    if 'gmm' in report['results'] and 'ffn' in report['results']:
+        gmm_us = report['results']['gmm'].get('event_median_us')
+        ffn_us = report['results']['ffn'].get('event_median_us')
+        if gmm_us and ffn_us:
+            print(
+                f'gmm {gmm_us:.2f} us  ffn {ffn_us:.2f} us  gmm/ffn={gmm_us / ffn_us:.3f}x',
+                flush=True,
+            )
 
     print(f'Saved {args.output}', flush=True)
-    return int(not result.get('correct') or 'error' in result)
+    return int(any(not v.get('correct') or 'error' in v for v in report['results'].values()))
 
 
 if __name__ == '__main__':
