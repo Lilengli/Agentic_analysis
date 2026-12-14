@@ -1,0 +1,202 @@
+{
+  "schema_version": "0.1.0",
+  "hardware_profile": {
+    "name": "Ascend_910B2_910B3",
+    "architecture": "DaVinci_Separated_Cube_Vector",
+    "cores": {
+      "aic_count": 24,
+      "aiv_count": 48,
+      "aiv_to_aic_ratio": 2
+    },
+    "inter_core_constraints": {
+      "direct_aic_aiv_onchip_scratchpad": false,
+      "aic_aiv_exchange_medium": ["L2_CACHE", "GM_HBM"],
+      "hardware_sync_mechanism": "cross_core_flag_with_gm_relay"
+    }
+  },
+  "memory_nodes": {
+    "GM_HBM": {
+      "scope": "global_shared",
+      "capacity_bytes": 68719476736,
+      "peak_bandwidth_gbps": 1600,
+      "accessible_by": ["AIC", "AIV"]
+    },
+    "L2_CACHE": {
+      "scope": "chip_shared_implicit",
+      "capacity_bytes": 201326592,
+      "peak_bandwidth_gbps": 4000,
+      "accessible_by": ["AIC", "AIV"],
+      "explicit_addressable": false,
+      "note": "Shared implicit cache; bounded GM relay buffers smaller than L2 stay L2-resident."
+    },
+    "AIC_L1": {
+      "scope": "aic_private",
+      "capacity_bytes": 524288,
+      "accessible_by": ["AIC"]
+    },
+    "AIC_L0A": {
+      "scope": "aic_private",
+      "capacity_bytes": 65536,
+      "accessible_by": ["AIC"]
+    },
+    "AIC_L0B": {
+      "scope": "aic_private",
+      "capacity_bytes": 65536,
+      "accessible_by": ["AIC"]
+    },
+    "AIC_L0C": {
+      "scope": "aic_private",
+      "capacity_bytes": 131072,
+      "accessible_by": ["AIC"]
+    },
+    "AIV_UB": {
+      "scope": "aiv_private",
+      "capacity_bytes": 196608,
+      "accessible_by": ["AIV"]
+    }
+  },
+  "transfer_edges": [
+    {
+      "id": "aic_gm_to_l1",
+      "src": "GM_HBM",
+      "dst": "AIC_L1",
+      "owner": "AIC",
+      "pipe": "MTE2",
+      "engine_count": 24,
+      "issue_queue_depth": 16,
+      "supported_transforms": ["ND2NZ", "strided_copy"],
+      "preferred_access_pattern": "large_contiguous_or_block_aligned",
+      "min_efficient_chunk_bytes": 16384,
+      "cost_params": {
+        "calibrated": false,
+        "issue_overhead_ns": 80.0,
+        "effective_bw_ratio_small_chunk": 0.25,
+        "effective_bw_ratio_large_chunk": 0.85
+      }
+    },
+    {
+      "id": "aic_l2_to_l1",
+      "src": "L2_CACHE",
+      "dst": "AIC_L1",
+      "owner": "AIC",
+      "pipe": "MTE2",
+      "engine_count": 24,
+      "issue_queue_depth": 16,
+      "supported_transforms": ["ND2NZ", "contiguous_copy"],
+      "preferred_access_pattern": "contiguous_packed_relay",
+      "min_efficient_chunk_bytes": 4096,
+      "cost_params": {
+        "calibrated": false,
+        "issue_overhead_ns": 35.0,
+        "effective_bw_ratio": 0.8
+      }
+    },
+    {
+      "id": "aic_l1_to_l0",
+      "src": "AIC_L1",
+      "dst": "AIC_L0A_L0B",
+      "owner": "AIC",
+      "pipe": "MTE1",
+      "engine_count": 24,
+      "supported_transforms": ["fractal_load"],
+      "preferred_access_pattern": "tile_contiguous"
+    },
+    {
+      "id": "aic_l0c_to_gm",
+      "src": "AIC_L0C",
+      "dst": "GM_HBM",
+      "owner": "AIC",
+      "pipe": "FIXP",
+      "engine_count": 24,
+      "supported_transforms": ["fp32_to_bf16_fp16", "quant", "bias_add", "relu"],
+      "preferred_access_pattern": "contiguous_tile_store"
+    },
+    {
+      "id": "aiv_gm_to_ub",
+      "src": "GM_HBM",
+      "dst": "AIV_UB",
+      "owner": "AIV",
+      "pipe": "MTE2",
+      "engine_count": 48,
+      "issue_queue_depth": 16,
+      "supported_transforms": ["indexed_gather", "simd_gather", "contiguous_copy"],
+      "preferred_access_pattern": "fine_grained_discrete_or_contiguous",
+      "min_efficient_chunk_bytes": 512,
+      "cost_params": {
+        "calibrated": false,
+        "issue_overhead_ns": 40.0,
+        "effective_bw_ratio_small_chunk": 0.7,
+        "effective_bw_ratio_large_chunk": 0.9
+      }
+    },
+    {
+      "id": "aiv_ub_to_l2_gm",
+      "src": "AIV_UB",
+      "dst": "L2_CACHE",
+      "owner": "AIV",
+      "pipe": "MTE3",
+      "engine_count": 48,
+      "supported_transforms": ["contiguous_pack_store"],
+      "preferred_access_pattern": "packed_contiguous_relay",
+      "cost_params": {
+        "calibrated": false,
+        "issue_overhead_ns": 30.0,
+        "effective_bw_ratio": 0.8
+      }
+    }
+  ],
+  "movement_primitives": {
+    "DirectLoad_AIC": {
+      "description": "AIC loads operands directly from GM into L1 via AIC.MTE2 without AIV staging.",
+      "edge_sequence": ["aic_gm_to_l1", "aic_l1_to_l0"],
+      "requires_relay_buffer": false,
+      "requires_cross_core_sync": false,
+      "when_preferred": {
+        "indexing_mode_in": ["contiguous", "coarse_block_sparse"],
+        "contiguous_chunk_bytes_gte": 16384
+      }
+    },
+    "StagedGatherPack_AIV_to_AIC": {
+      "description": "AIV cores use 2x MTE2 concurrency to gather discrete chunks into UB, pack them into contiguous tiles, and write to a bounded L2-resident GM relay buffer for AIC to read contiguously.",
+      "edge_sequence": ["aiv_gm_to_ub", "aiv_ub_to_l2_gm", "aic_l2_to_l1", "aic_l1_to_l0"],
+      "requires_relay_buffer": true,
+      "requires_cross_core_sync": true,
+      "pipeline_overlap": {
+        "enabled": true,
+        "ping_pong_slots": 2,
+        "relay_tile_tokens": 256,
+        "sync_overhead_ns": 250.0,
+        "calibrated": false
+      },
+      "constraints": {
+        "relay_buffer_bytes_lte_l2_fraction": 0.25,
+        "per_aiv_tile_bytes_lte_ub_fraction": 0.5
+      },
+      "when_preferred": {
+        "indexing_mode_in": ["indirect_gather", "fine_block_sparse"],
+        "contiguous_chunk_bytes_lt": 16384,
+        "consumer": "AIC"
+      }
+    }
+  },
+  "decision_policy": {
+    "objective": "minimize_estimated_latency_ns",
+    "candidate_primitives": ["DirectLoad_AIC", "StagedGatherPack_AIV_to_AIC"],
+    "fallback_rule": "If StagedGatherPack relay buffer exceeds L2 budget or ping-pong UB budget, fall back to DirectLoad_AIC or shrink relay tile size."
+  },
+  "workload_example": {
+    "name": "DeepSeek_SparseFlashAttention_Decode_16K_TopK2048",
+    "consumer": "AIC",
+    "indexing_mode": "indirect_gather",
+    "sparse_block_size": 1,
+    "topk_tokens": 2048,
+    "bytes_per_kv_token": 1152,
+    "derived_access_pattern": {
+      "total_bytes": 2359296,
+      "contiguous_chunk_bytes": 1152,
+      "num_requests": 2048
+    },
+    "expected_selected_primitive": "StagedGatherPack_AIV_to_AIC",
+    "note": "bytes_per_kv_token = (512 + 64) * 2B (BF16). At sparse_block_size=1, chunk=1152B << 16384B; if sparse_block_size increases to 16 or 64, chunk becomes 18432B or 73728B, shifting preference toward DirectLoad_AIC."
+  }
+}
