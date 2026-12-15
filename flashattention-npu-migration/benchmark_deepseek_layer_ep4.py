@@ -470,16 +470,17 @@ def main():
                 torch.npu.synchronize()
 
         if rank == 0:
+            cfg = dict(vars(args))
+            cfg['profile_dir'] = str(args.profile_dir)
+            cfg['output'] = str(args.output)
             report = {
                 'world_size': world_size,
                 'device': torch.npu.get_device_name(device),
-                'config': vars(args),
+                'config': cfg,
                 'finite': finite,
                 'timing': medians,
                 'kernels': kernels,
             }
-            report['config']['profile_dir'] = str(args.profile_dir)
-            report['config']['output'] = str(args.output)
             args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
             print(f'Saved {args.output}', flush=True)
 
