@@ -29,6 +29,12 @@ def alloc_weight(torch, shape, dtype, device, scale):
     return w
 
 
+def alloc_int8_weight(torch, shape, scale_shape, scale_dtype, device):
+    w = torch.randint(-64, 64, shape, dtype=torch.int8, device=device)
+    s = torch.full(scale_shape, 0.01, dtype=scale_dtype, device=device)
+    return w, s
+
+
 def build_layer_state(torch, device, args, dtype):
     h = args.hidden_size
     q_rank = args.q_lora_rank
@@ -49,12 +55,20 @@ def build_layer_state(torch, device, args, dtype):
     norm2_w = torch.ones(h, dtype=dtype, device=device)
 
     # MLA weights (absorbed decode form)
-    q_a_w = alloc_weight(torch, (h, q_rank), dtype, device, 1.0 / math.sqrt(h))
-    q_b_nope_w = alloc_weight(torch, (q_rank, n_heads * kv_rank), dtype, device, 1.0 / math.sqrt(q_rank))
-    q_b_rope_w = alloc_weight(torch, (q_rank, n_heads * rope_dim), dtype, device, 1.0 / math.sqrt(q_rank))
+    if args.quant == 'w8a8':
+        s_dt = torch.bfloat16 if dtype == torch.bfloat16 else torch.float32
+        q_a_w, q_a_s = alloc_int8_weight(torch, (h, q_rank), (q_rank,), s_dt, device)
+        q_b_nope_w, q_b_nope_s = alloc_int8_weight(torch, (q_rank, n_heads * kv_rank), (n_heads * kv_rank,), s_dt, device)
+        q_b_rope_w, q_b_rope_s = alloc_int8_weight(torch, (q_rank, n_heads * rope_dim), (n_heads * rope_dim,), s_dt, device)
+        o_w, o_s = alloc_int8_weight(torch, (n_heads * v_dim, h), (h,), s_dt, device)
+    else:
+        q_a_w = alloc_weight(torch, (h, q_rank), dtype, device, 1.0 / math.sqrt(h))
+        q_b_nope_w = alloc_weight(torch, (q_rank, n_heads * kv_rank), dtype, device, 1.0 / math.sqrt(q_rank))
+        q_b_rope_w = alloc_weight(torch, (q_rank, n_heads * rope_dim), dtype, device, 1.0 / math.sqrt(q_rank))
+        o_w = alloc_weight(torch, (n_heads * v_dim, h), dtype, device, 1.0 / math.sqrt(n_heads * v_dim))
+        q_a_s = q_b_nope_s = q_b_rope_s = o_s = None
     kv_a_w = alloc_weight(torch, (h, kv_rank + rope_dim), dtype, device, 1.0 / math.sqrt(h))
     w_uv = alloc_weight(torch, (n_heads, kv_rank, v_dim), dtype, device, 1.0 / math.sqrt(kv_rank))
-    o_w = alloc_weight(torch, (n_heads * v_dim, h), dtype, device, 1.0 / math.sqrt(n_heads * v_dim))
 
     # Compressed KV cache + sparse indices
     k_cache = alloc_weight(torch, (t, args.seq_kv, 1, kv_rank), dtype, device, 1.0 / math.sqrt(kv_rank))
@@ -68,33 +82,39 @@ def build_layer_state(torch, device, args, dtype):
     # MoE weights
     gate_w = alloc_weight(torch, (h, n_exp), dtype, device, 1.0 / math.sqrt(h))
     gate_bias = torch.randn(n_exp, dtype=dtype, device=device) * 0.1
-    w13 = alloc_weight(torch, (n_exp, h, 2 * inter), dtype, device, 1.0 / math.sqrt(h))
-    w2 = alloc_weight(torch, (n_exp, inter, h), dtype, device, 1.0 / math.sqrt(inter))
-
-    # Shared expert weights
-    shared_w13 = alloc_weight(torch, (h, 2 * inter), dtype, device, 1.0 / math.sqrt(h))
-    shared_w2 = alloc_weight(torch, (inter, h), dtype, device, 1.0 / math.sqrt(inter))
+    if args.quant == 'w8a8':
+        s_dt = torch.bfloat16 if dtype == torch.bfloat16 else torch.float32
+        w13, w13_s = alloc_int8_weight(torch, (n_exp, h, 2 * inter), (n_exp, 2 * inter), s_dt, device)
+        w2, w2_s = alloc_int8_weight(torch, (n_exp, inter, h), (n_exp, h), s_dt, device)
+        shared_w13, shared_w13_s = alloc_int8_weight(torch, (h, 2 * inter), (2 * inter,), s_dt, device)
+        shared_w2, shared_w2_s = alloc_int8_weight(torch, (inter, h), (h,), s_dt, device)
+    else:
+        w13 = alloc_weight(torch, (n_exp, h, 2 * inter), dtype, device, 1.0 / math.sqrt(h))
+        w2 = alloc_weight(torch, (n_exp, inter, h), dtype, device, 1.0 / math.sqrt(inter))
+        shared_w13 = alloc_weight(torch, (h, 2 * inter), dtype, device, 1.0 / math.sqrt(h))
+        shared_w2 = alloc_weight(torch, (inter, h), dtype, device, 1.0 / math.sqrt(inter))
+        w13_s = w2_s = shared_w13_s = shared_w2_s = None
 
     state = {
         'x': x,
         'norm1_w': norm1_w,
         'q_norm_w': q_norm_w,
         'norm2_w': norm2_w,
-        'q_a_w': q_a_w,
-        'q_b_nope_w': q_b_nope_w,
-        'q_b_rope_w': q_b_rope_w,
+        'q_a_w': q_a_w, 'q_a_s': q_a_s,
+        'q_b_nope_w': q_b_nope_w, 'q_b_nope_s': q_b_nope_s,
+        'q_b_rope_w': q_b_rope_w, 'q_b_rope_s': q_b_rope_s,
         'kv_a_w': kv_a_w,
         'w_uv': w_uv,
-        'o_w': o_w,
+        'o_w': o_w, 'o_s': o_s,
         'k_cache': k_cache,
         'kr_cache': kr_cache,
         'sparse_indices': sparse_indices,
         'gate_w': gate_w,
         'gate_bias': gate_bias,
-        'w13': w13,
-        'w2': w2,
-        'shared_w13': shared_w13,
-        'shared_w2': shared_w2,
+        'w13': w13, 'w13_s': w13_s,
+        'w2': w2, 'w2_s': w2_s,
+        'shared_w13': shared_w13, 'shared_w13_s': shared_w13_s,
+        'shared_w2': shared_w2, 'shared_w2_s': shared_w2_s,
     }
 
     if args.include_indexer:
@@ -205,6 +225,8 @@ def main():
     parser.add_argument('--indexer-heads', type=int, default=64)
     parser.add_argument('--indexer-dim', type=int, default=128)
     parser.add_argument('--dtype', choices=('bf16', 'fp16'), default='bf16')
+    parser.add_argument('--quant', choices=('none', 'w8a8'), default='none',
+                        help='none: BF16/FP16; w8a8: INT8 dynamic quantization for MLA linears + MoE + Shared')
     parser.add_argument('--seed', type=int, default=1234)
     parser.add_argument('--warmup', type=int, default=5)
     parser.add_argument('--repeat', type=int, default=20)
@@ -234,13 +256,63 @@ def main():
         f"device={torch.npu.get_device_name(device)} tokens={args.num_tokens} "
         f"seq_kv={args.seq_kv} topk_kv={args.topk_kv} bs={args.sparse_block_size} "
         f"experts={args.num_experts} topk_exp={args.topk_experts} "
-        f"include_indexer={args.include_indexer} (has_npu_lightning_indexer={has_npu_indexer}) dtype={args.dtype}",
+        f"include_indexer={args.include_indexer} (has_npu_lightning_indexer={has_npu_indexer}) "
+        f"dtype={args.dtype} quant={args.quant}",
         flush=True,
     )
     print('[init] allocating one DeepSeek-V3 MoE layer on NPU...', flush=True)
     st = build_layer_state(torch, device, args, dtype)
     torch.npu.synchronize()
     print('[init] allocation complete.', flush=True)
+
+    # Probe scale dtype for W8A8 dynamic quant (some CANN versions want float32 scale even for bf16 output)
+    if args.quant == 'w8a8':
+        def _probe_scale_dtype():
+            xq, xs = torch_npu.npu_dynamic_quant(st['x'][:1])
+            for cand in (torch.bfloat16, torch.float32):
+                try:
+                    w_s = st['q_a_s'].to(cand)
+                    torch_npu.npu_quant_matmul(xq, st['q_a_w'], w_s, pertoken_scale=xs, output_dtype=dtype)
+                    return cand
+                except RuntimeError:
+                    continue
+            return torch.float32
+
+        scale_dt = _probe_scale_dtype()
+        for k in ('q_a_s', 'q_b_nope_s', 'q_b_rope_s', 'o_s', 'w13_s', 'w2_s', 'shared_w13_s', 'shared_w2_s'):
+            if st[k] is not None and st[k].dtype != scale_dt:
+                st[k] = st[k].to(scale_dt)
+        print(f'[init] W8A8 scale dtype={scale_dt}', flush=True)
+
+    def linear_op(inp, w, w_s):
+        if args.quant == 'w8a8':
+            xq, xs = torch_npu.npu_dynamic_quant(inp)
+            return torch_npu.npu_quant_matmul(xq, w, w_s, pertoken_scale=xs, output_dtype=dtype)
+        return torch.matmul(inp, w)
+
+    def gmm_op(inp, w, w_s, group_list):
+        if args.quant == 'w8a8':
+            xq, xs = torch_npu.npu_dynamic_quant(inp)
+            return torch_npu.npu_grouped_matmul(
+                x=[xq],
+                weight=[w],
+                scale=[w_s],
+                per_token_scale=[xs],
+                group_list=group_list,
+                split_item=2,
+                group_type=0,
+                group_list_type=1,
+                output_dtype=dtype,
+            )[0]
+        return torch_npu.npu_grouped_matmul(
+            x=[inp],
+            weight=[w],
+            bias=None,
+            group_list=group_list,
+            split_item=2,
+            group_type=0,
+            group_list_type=1,
+        )[0]
 
     def _ev(record):
         if not record:
@@ -256,10 +328,14 @@ def main():
         h1 = torch_npu.npu_rms_norm(x, st['norm1_w'], epsilon=1e-6)[0]
 
         # 2. MLA Q & KV projections
-        q_c = torch.matmul(h1, st['q_a_w'])
+        q_c = linear_op(h1, st['q_a_w'], st['q_a_s'])
         q_c = torch_npu.npu_rms_norm(q_c, st['q_norm_w'], epsilon=1e-6)[0]
-        q_nope = torch.matmul(q_c, st['q_b_nope_w']).reshape(args.num_tokens, 1, args.num_heads, args.kv_lora_rank)
-        q_rope = torch.matmul(q_c, st['q_b_rope_w']).reshape(args.num_tokens, 1, args.num_heads, args.rope_dim)
+        q_nope = linear_op(q_c, st['q_b_nope_w'], st['q_b_nope_s']).reshape(
+            args.num_tokens, 1, args.num_heads, args.kv_lora_rank
+        )
+        q_rope = linear_op(q_c, st['q_b_rope_w'], st['q_b_rope_s']).reshape(
+            args.num_tokens, 1, args.num_heads, args.rope_dim
+        )
         _kv_new = torch.matmul(h1, st['kv_a_w'])
 
         # 2.5 Optional DSA Lightning Indexer (proj + fused or eager score/topk)
@@ -320,7 +396,7 @@ def main():
         # 4. Absorbed W_uv + o_proj + residual
         attn_heads = attn_c.reshape(args.num_tokens, args.num_heads, args.kv_lora_rank).transpose(0, 1)
         attn_v = torch.bmm(attn_heads, st['w_uv']).transpose(0, 1).reshape(args.num_tokens, -1)
-        attn_out = torch.matmul(attn_v, st['o_w'])
+        attn_out = linear_op(attn_v, st['o_w'], st['o_s'])
         res1 = x + attn_out
 
         # 5. Post-attention RMSNorm
@@ -357,25 +433,9 @@ def main():
             quant_mode=-1,
             row_idx_type=1,
         )
-        gate_up = torch_npu.npu_grouped_matmul(
-            x=[expanded_x],
-            weight=[st['w13']],
-            bias=None,
-            group_list=tokens_per_expert,
-            split_item=2,
-            group_type=0,
-            group_list_type=1,
-        )[0]
+        gate_up = gmm_op(expanded_x, st['w13'], st['w13_s'], tokens_per_expert)
         act = torch_npu.npu_swiglu(gate_up, dim=-1)
-        down = torch_npu.npu_grouped_matmul(
-            x=[act],
-            weight=[st['w2']],
-            bias=None,
-            group_list=tokens_per_expert,
-            split_item=2,
-            group_type=0,
-            group_list_type=1,
-        )[0]
+        down = gmm_op(act, st['w2'], st['w2_s'], tokens_per_expert)
         moe_out = torch_npu.npu_moe_token_unpermute(
             permuted_tokens=down,
             sorted_indices=expanded_row_idx,
@@ -383,9 +443,9 @@ def main():
         )
 
         # 7. Shared expert + residual
-        s_gate_up = torch.matmul(h2, st['shared_w13'])
+        s_gate_up = linear_op(h2, st['shared_w13'], st['shared_w13_s'])
         s_act = torch_npu.npu_swiglu(s_gate_up, dim=-1)
-        shared_out = torch.matmul(s_act, st['shared_w2'])
+        shared_out = linear_op(s_act, st['shared_w2'], st['shared_w2_s'])
         out = res1 + moe_out + shared_out
         t_end = _ev(record)
 
