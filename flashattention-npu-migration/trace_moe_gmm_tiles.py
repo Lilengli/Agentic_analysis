@@ -19,11 +19,10 @@ from pathlib import Path
 
 DRIVER_CODE = r"""
 import json
-import sys
 import torch
 import torch_npu
 
-cfg = json.loads(sys.argv[1])
+cfg = json.loads(__CFG_JSON__)
 device = torch.device('npu:0')
 torch.npu.set_device(device)
 dtype = torch.bfloat16
@@ -183,7 +182,7 @@ def main():
 
     cfg = json.dumps({'group_list': args.group_list, 'k': args.k, 'n': args.n})
     with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False, encoding='utf-8') as f:
-        f.write(DRIVER_CODE)
+        f.write(DRIVER_CODE.replace('__CFG_JSON__', repr(cfg)))
         driver_path = Path(f.name)
 
     try:
@@ -193,7 +192,7 @@ def main():
             '--kernel-name=GroupedMatmul|grouped_matmul',
             '--launch-count=1',
             f'--output={sim_dir}',
-            sys.executable, '-u', str(driver_path), cfg,
+            sys.executable, '-u', str(driver_path),
         ]
         print(f'[sim] soc={soc} group_list={args.group_list} K={args.k} N={args.n}', flush=True)
         print('[sim] running:', ' '.join(cmd), flush=True)
