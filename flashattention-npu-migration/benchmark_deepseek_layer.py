@@ -35,7 +35,7 @@ def alloc_int8_weight(torch, shape, scale_shape, scale_dtype, device):
     return w, s
 
 
-def build_layer_state(torch, device, args, dtype):
+def build_layer_state(torch, torch_npu, device, args, dtype):
     h = args.hidden_size
     q_rank = args.q_lora_rank
     kv_rank = args.kv_lora_rank
@@ -54,19 +54,20 @@ def build_layer_state(torch, device, args, dtype):
     q_norm_w = torch.ones(q_rank, dtype=dtype, device=device)
     norm2_w = torch.ones(h, dtype=dtype, device=device)
 
-    # MLA weights (absorbed decode form)
+    # MLA weights (absorbed decode form; keep q_b_nope in BF16 FRACTAL_NZ to avoid TransData & N=65536 quant regression)
     if args.quant == 'w8a8':
         s_dt = torch.bfloat16 if dtype == torch.bfloat16 else torch.float32
         q_a_w, q_a_s = alloc_int8_weight(torch, (h, q_rank), (q_rank,), s_dt, device)
-        q_b_nope_w, q_b_nope_s = alloc_int8_weight(torch, (q_rank, n_heads * kv_rank), (n_heads * kv_rank,), s_dt, device)
         q_b_rope_w, q_b_rope_s = alloc_int8_weight(torch, (q_rank, n_heads * rope_dim), (n_heads * rope_dim,), s_dt, device)
         o_w, o_s = alloc_int8_weight(torch, (n_heads * v_dim, h), (h,), s_dt, device)
     else:
         q_a_w = alloc_weight(torch, (h, q_rank), dtype, device, 1.0 / math.sqrt(h))
-        q_b_nope_w = alloc_weight(torch, (q_rank, n_heads * kv_rank), dtype, device, 1.0 / math.sqrt(q_rank))
         q_b_rope_w = alloc_weight(torch, (q_rank, n_heads * rope_dim), dtype, device, 1.0 / math.sqrt(q_rank))
         o_w = alloc_weight(torch, (n_heads * v_dim, h), dtype, device, 1.0 / math.sqrt(n_heads * v_dim))
-        q_a_s = q_b_nope_s = q_b_rope_s = o_s = None
+        q_a_s = q_b_rope_s = o_s = None
+    q_b_nope_w = alloc_weight(torch, (q_rank, n_heads * kv_rank), dtype, device, 1.0 / math.sqrt(q_rank))
+    q_b_nope_w = torch_npu.npu_format_cast(q_b_nope_w.contiguous(), 29)
+    q_b_nope_s = None
     kv_a_w = alloc_weight(torch, (h, kv_rank + rope_dim), dtype, device, 1.0 / math.sqrt(h))
     w_uv = alloc_weight(torch, (n_heads, kv_rank, v_dim), dtype, device, 1.0 / math.sqrt(kv_rank))
 
@@ -84,7 +85,9 @@ def build_layer_state(torch, device, args, dtype):
     gate_bias = torch.randn(n_exp, dtype=dtype, device=device) * 0.1
     if args.quant == 'w8a8':
         s_dt = torch.bfloat16 if dtype == torch.bfloat16 else torch.float32
-        w13, w13_s = alloc_int8_weight(torch, (n_exp, h, 2 * inter), (n_exp, 2 * inter), s_dt, device)
+        w13_nd, w13_s = alloc_int8_weight(torch, (n_exp, h, 2 * inter), (n_exp, 2 * inter), torch.float32, device)
+        w13 = torch_npu.npu_format_cast(w13_nd.contiguous(), 29)
+        del w13_nd
         w2, w2_s = alloc_int8_weight(torch, (n_exp, inter, h), (n_exp, h), s_dt, device)
         shared_w13, shared_w13_s = alloc_int8_weight(torch, (h, 2 * inter), (2 * inter,), s_dt, device)
         shared_w2, shared_w2_s = alloc_int8_weight(torch, (inter, h), (h,), s_dt, device)
@@ -247,6 +250,7 @@ def main():
 
     device = torch.device('npu:0')
     torch.npu.set_device(device)
+    torch.npu.config.allow_internal_format = True
     dtype = torch.bfloat16 if args.dtype == 'bf16' else torch.float16
     scale = 1.0 / math.sqrt(args.kv_lora_rank + args.rope_dim)
     active_num = args.num_tokens * args.topk_experts
@@ -261,11 +265,11 @@ def main():
         flush=True,
     )
     print('[init] allocating one DeepSeek-V3 MoE layer on NPU...', flush=True)
-    st = build_layer_state(torch, device, args, dtype)
+    st = build_layer_state(torch, torch_npu, device, args, dtype)
     torch.npu.synchronize()
     print('[init] allocation complete.', flush=True)
 
-    # Probe scale dtype for W8A8 dynamic quant (some CANN versions want float32 scale even for bf16 output)
+    # Probe scale dtype for W8A8 dynamic quant (keep w13_s fp32 for fused npu_grouped_matmul_swiglu_quant)
     if args.quant == 'w8a8':
         def _probe_scale_dtype():
             xq, xs = torch_npu.npu_dynamic_quant(st['x'][:1])
@@ -279,7 +283,7 @@ def main():
             return torch.float32
 
         scale_dt = _probe_scale_dtype()
-        for k in ('q_a_s', 'q_b_nope_s', 'q_b_rope_s', 'o_s', 'w13_s', 'w2_s', 'shared_w13_s', 'shared_w2_s'):
+        for k in ('q_a_s', 'q_b_rope_s', 'o_s', 'w2_s', 'shared_w13_s', 'shared_w2_s'):
             if st[k] is not None and st[k].dtype != scale_dt:
                 st[k] = st[k].to(scale_dt)
         print(f'[init] W8A8 scale dtype={scale_dt}', flush=True)
@@ -330,7 +334,7 @@ def main():
         # 2. MLA Q & KV projections
         q_c = linear_op(h1, st['q_a_w'], st['q_a_s'])
         q_c = torch_npu.npu_rms_norm(q_c, st['q_norm_w'], epsilon=1e-6)[0]
-        q_nope = linear_op(q_c, st['q_b_nope_w'], st['q_b_nope_s']).reshape(
+        q_nope = torch.matmul(q_c, st['q_b_nope_w']).reshape(
             args.num_tokens, 1, args.num_heads, args.kv_lora_rank
         )
         q_rope = linear_op(q_c, st['q_b_rope_w'], st['q_b_rope_s']).reshape(
@@ -433,9 +437,27 @@ def main():
             quant_mode=-1,
             row_idx_type=1,
         )
-        gate_up = gmm_op(expanded_x, st['w13'], st['w13_s'], tokens_per_expert)
-        act = torch_npu.npu_swiglu(gate_up, dim=-1)
-        down = gmm_op(act, st['w2'], st['w2_s'], tokens_per_expert)
+        if args.quant == 'w8a8':
+            xq_m, xs_m = torch_npu.npu_dynamic_quant(expanded_x)
+            cumsum_exp = torch.cumsum(tokens_per_expert, dim=0).to(torch.int64)
+            act_q, act_s = torch_npu.npu_grouped_matmul_swiglu_quant(
+                xq_m, st['w13'], cumsum_exp, st['w13_s'], xs_m
+            )[:2]
+            down = torch_npu.npu_grouped_matmul(
+                x=[act_q],
+                weight=[st['w2']],
+                scale=[st['w2_s']],
+                per_token_scale=[act_s],
+                group_list=tokens_per_expert,
+                split_item=2,
+                group_type=0,
+                group_list_type=1,
+                output_dtype=dtype,
+            )[0]
+        else:
+            gate_up = gmm_op(expanded_x, st['w13'], st['w13_s'], tokens_per_expert)
+            act = torch_npu.npu_swiglu(gate_up, dim=-1)
+            down = gmm_op(act, st['w2'], st['w2_s'], tokens_per_expert)
         moe_out = torch_npu.npu_moe_token_unpermute(
             permuted_tokens=down,
             sorted_indices=expanded_row_idx,
