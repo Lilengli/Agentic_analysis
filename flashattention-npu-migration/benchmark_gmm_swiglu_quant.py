@@ -79,6 +79,7 @@ def main():
 
     device = torch.device('npu:0')
     torch.npu.set_device(device)
+    torch.npu.config.allow_internal_format = True
     torch.manual_seed(args.seed)
 
     e = args.num_experts
@@ -87,17 +88,13 @@ def main():
 
     print(f'device={torch.npu.get_device_name(device)} E={e} K={k} 2*I={n2}', flush=True)
     w_nd = torch.randint(-32, 32, (e, k, n2), dtype=torch.int8, device=device)
-    try:
-        w_nz = torch_npu.npu_format_cast(w_nd, 29)  # ACL_FORMAT_FRACTAL_NZ
-        nz_ok = True
-    except Exception:
-        w_nz = w_nd
-        nz_ok = False
+    w_nz = torch_npu.npu_format_cast(w_nd.contiguous(), 29)  # ACL_FORMAT_FRACTAL_NZ
+    nz_fmt = torch_npu.get_npu_format(w_nz)
     w_scale_f32 = torch.full((e, n2), 0.005, dtype=torch.float32, device=device)
     w_scale_bf16 = w_scale_f32.to(torch.bfloat16)
-    print(f'[init] weight FRACTAL_NZ cast={nz_ok}', flush=True)
+    print(f'[init] weight format after npu_format_cast(29): {nz_fmt} (expected 29=FRACTAL_NZ)', flush=True)
 
-    report = {'device': torch.npu.get_device_name(device), 'E': e, 'K': k, '2I': n2, 'nz_ok': nz_ok, 'runs': []}
+    report = {'device': torch.npu.get_device_name(device), 'E': e, 'K': k, '2I': n2, 'nz_fmt': int(nz_fmt), 'runs': []}
 
     with torch.inference_mode():
         for m_tot in args.total_tokens:
@@ -111,27 +108,24 @@ def main():
             x_q, x_scale = torch_npu.npu_dynamic_quant(x_bf16)
 
             fused_cfg = None
-            fused_err = None
-            for w_try, w_label in ((w_nz, 'nz'), (w_nd, 'nd')):
-                for gl_try, gl_label in ((cumsum, 'cumsum'), (counts, 'counts')):
-                    for ws_try, ws_label in ((w_scale_f32, 'fp32'), (w_scale_bf16, 'bf16')):
-                        try:
-                            torch_npu.npu_grouped_matmul_swiglu_quant(
-                                x_q, w_try, gl_try, ws_try, x_scale
-                            )
-                            fused_cfg = (w_try, gl_try, ws_try, f'w={w_label},gl={gl_label},ws={ws_label}')
-                            break
-                        except Exception as exc:
-                            fused_err = f'{type(exc).__name__}: {exc}'
-                    if fused_cfg:
+            fused_errs = []
+            for gl_try, gl_label in ((cumsum, 'cumsum'), (counts, 'counts')):
+                for ws_try, ws_label in ((w_scale_f32, 'fp32'), (w_scale_bf16, 'bf16')):
+                    try:
+                        torch_npu.npu_grouped_matmul_swiglu_quant(
+                            x_q, w_nz, gl_try, ws_try, x_scale
+                        )
+                        fused_cfg = (w_nz, gl_try, ws_try, f'w=nz(fmt={nz_fmt}),gl={gl_label},ws={ws_label}')
                         break
+                    except Exception as exc:
+                        fused_errs.append(f'[gl={gl_label},ws={ws_label}] {type(exc).__name__}: {exc}')
                 if fused_cfg:
                     break
 
             entry = {'total_tokens': m_tot}
             if fused_cfg is None:
-                print(f'fused FAILED: {fused_err}', flush=True)
-                entry['error'] = fused_err
+                print('fused FAILED:\n' + '\n'.join(fused_errs), flush=True)
+                entry['error'] = fused_errs[0]
             else:
                 w_use, gl_use, ws_use, cfg_str = fused_cfg
 
