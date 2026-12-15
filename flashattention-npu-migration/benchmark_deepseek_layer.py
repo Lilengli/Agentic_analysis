@@ -75,7 +75,7 @@ def build_layer_state(torch, device, args, dtype):
     shared_w13 = alloc_weight(torch, (h, 2 * inter), dtype, device, 1.0 / math.sqrt(h))
     shared_w2 = alloc_weight(torch, (inter, h), dtype, device, 1.0 / math.sqrt(inter))
 
-    return {
+    state = {
         'x': x,
         'norm1_w': norm1_w,
         'q_norm_w': q_norm_w,
@@ -97,28 +97,33 @@ def build_layer_state(torch, device, args, dtype):
         'shared_w2': shared_w2,
     }
 
+    if args.include_indexer:
+        h_i = args.indexer_heads
+        d_i = args.indexer_dim
+        state['idx_q_w'] = alloc_weight(torch, (q_rank, h_i * d_i), dtype, device, 1.0 / math.sqrt(q_rank))
+        state['idx_k_w'] = alloc_weight(torch, (h, d_i), dtype, device, 1.0 / math.sqrt(h))
+        state['idx_w_w'] = alloc_weight(torch, (h, h_i), dtype, device, 1.0 / math.sqrt(h))
+        state['idx_k_cache'] = alloc_weight(torch, (t, args.seq_kv, d_i), dtype, device, 1.0 / math.sqrt(d_i))
 
-def benchmark(torch, call, warmup, repeat):
+    return state
+
+
+def benchmark_stages(torch, run_layer_with_events, warmup, repeat):
     for _ in range(warmup):
-        call()
+        run_layer_with_events(record=False)
     torch.npu.synchronize()
-    events, wall = [], []
+    stage_samples = {}
+    wall = []
     for _ in range(repeat):
-        start = torch.npu.Event(enable_timing=True)
-        end = torch.npu.Event(enable_timing=True)
         before = time.perf_counter_ns()
-        start.record()
-        call()
-        end.record()
+        ev = run_layer_with_events(record=True)
         torch.npu.synchronize()
         wall.append((time.perf_counter_ns() - before) / 1000.0)
-        events.append(start.elapsed_time(end) * 1000.0)
-    return {
-        'event_median_us': statistics.median(events),
-        'wall_median_us': statistics.median(wall),
-        'event_samples_us': events,
-        'wall_samples_us': wall,
-    }
+        for name, (s, e) in ev.items():
+            stage_samples.setdefault(name, []).append(s.elapsed_time(e) * 1000.0)
+    medians = {f'{k}_median_us': statistics.median(v) for k, v in stage_samples.items()}
+    medians['wall_median_us'] = statistics.median(wall)
+    return medians
 
 
 def summarize_kernel_csv(csv_path: Path):
@@ -193,6 +198,10 @@ def main():
     parser.add_argument('--n-group', type=int, default=8)
     parser.add_argument('--k-group', type=int, default=4)
     parser.add_argument('--routed-scaling-factor', type=float, default=2.5)
+    parser.add_argument('--include-indexer', action='store_true',
+                        help='Include DSA Lightning Indexer scoring + Top-K(topk_kv) before SparseFlashAttention')
+    parser.add_argument('--indexer-heads', type=int, default=64)
+    parser.add_argument('--indexer-dim', type=int, default=128)
     parser.add_argument('--dtype', choices=('bf16', 'fp16'), default='bf16')
     parser.add_argument('--seed', type=int, default=1234)
     parser.add_argument('--warmup', type=int, default=5)
@@ -206,6 +215,9 @@ def main():
     if args.seq_kv % args.sparse_block_size != 0 or args.topk_kv % args.sparse_block_size != 0:
         parser.error('sparse-block-size must divide both seq-kv and topk-kv')
 
+    if args.include_indexer and args.sparse_block_size != 1:
+        parser.error('--include-indexer currently produces token-level indices (requires --sparse-block-size 1)')
+
     import torch
     import torch_npu
 
@@ -214,19 +226,29 @@ def main():
     dtype = torch.bfloat16 if args.dtype == 'bf16' else torch.float16
     scale = 1.0 / math.sqrt(args.kv_lora_rank + args.rope_dim)
     active_num = args.num_tokens * args.topk_experts
+    has_npu_indexer = hasattr(torch_npu, 'npu_lightning_indexer')
 
     print(
         f"device={torch.npu.get_device_name(device)} tokens={args.num_tokens} "
         f"seq_kv={args.seq_kv} topk_kv={args.topk_kv} bs={args.sparse_block_size} "
-        f"experts={args.num_experts} topk_exp={args.topk_experts} dtype={args.dtype}",
+        f"experts={args.num_experts} topk_exp={args.topk_experts} "
+        f"include_indexer={args.include_indexer} (has_npu_lightning_indexer={has_npu_indexer}) dtype={args.dtype}",
         flush=True,
     )
-    print('[init] allocating one DeepSeek-V3 MoE layer on NPU (~23 GB for 256 experts)...', flush=True)
+    print('[init] allocating one DeepSeek-V3 MoE layer on NPU...', flush=True)
     st = build_layer_state(torch, device, args, dtype)
     torch.npu.synchronize()
     print('[init] allocation complete.', flush=True)
 
-    def run_layer():
+    def _ev(record):
+        if not record:
+            return None
+        e = torch.npu.Event(enable_timing=True)
+        e.record()
+        return e
+
+    def run_layer_with_events(record=False):
+        t0 = _ev(record)
         x = st['x']
         # 1. Input RMSNorm
         h1 = torch_npu.npu_rms_norm(x, st['norm1_w'], epsilon=1e-6)[0]
@@ -238,12 +260,33 @@ def main():
         q_rope = torch.matmul(q_c, st['q_b_rope_w']).reshape(args.num_tokens, 1, args.num_heads, args.rope_dim)
         _kv_new = torch.matmul(h1, st['kv_a_w'])
 
+        # 2.5 Optional DSA Lightning Indexer (proj + score + topk)
+        t_idx0 = _ev(record)
+        if args.include_indexer:
+            q_idx = torch.matmul(q_c, st['idx_q_w']).reshape(args.num_tokens, args.indexer_heads, args.indexer_dim)
+            w_idx = torch.matmul(h1, st['idx_w_w'])  # [B, H_I]
+            _k_idx_new = torch.matmul(h1, st['idx_k_w'])
+            t_idx_proj = _ev(record)
+            dots = torch.bmm(q_idx, st['idx_k_cache'].transpose(1, 2))  # [B, H_I, seq_kv]
+            scores = torch.bmm(w_idx.unsqueeze(1), torch.relu(dots)).squeeze(1)  # [B, seq_kv]
+            t_idx_score = _ev(record)
+            sparse_indices = (
+                torch.topk(scores.float(), k=args.topk_kv, dim=-1, sorted=False)
+                .indices.to(torch.int32)
+                .reshape(args.num_tokens, 1, 1, args.topk_kv)
+            )
+            t_idx_end = _ev(record)
+        else:
+            sparse_indices = st['sparse_indices']
+            t_idx_proj = t_idx_score = t_idx_end = t_idx0
+
         # 3. SparseFlashAttention (MLA decode)
+        t_sfa0 = _ev(record)
         attn_c = torch_npu.npu_sparse_flash_attention(
             q_nope,
             st['k_cache'],
             st['k_cache'],
-            st['sparse_indices'],
+            sparse_indices,
             scale,
             query_rope=q_rope,
             key_rope=st['kr_cache'],
@@ -253,17 +296,19 @@ def main():
             layout_kv='BSND',
             sparse_block_size=args.sparse_block_size,
         )[0]  # [T, 1, N_heads, kv_lora_rank]
+        t_sfa1 = _ev(record)
 
         # 4. Absorbed W_uv + o_proj + residual
-        attn_heads = attn_c.reshape(args.num_tokens, args.num_heads, args.kv_lora_rank).transpose(0, 1)  # [H, T, 512]
-        attn_v = torch.bmm(attn_heads, st['w_uv']).transpose(0, 1).reshape(args.num_tokens, -1)  # [T, H*128]
+        attn_heads = attn_c.reshape(args.num_tokens, args.num_heads, args.kv_lora_rank).transpose(0, 1)
+        attn_v = torch.bmm(attn_heads, st['w_uv']).transpose(0, 1).reshape(args.num_tokens, -1)
         attn_out = torch.matmul(attn_v, st['o_w'])
         res1 = x + attn_out
 
         # 5. Post-attention RMSNorm
         h2 = torch_npu.npu_rms_norm(res1, st['norm2_w'], epsilon=1e-6)[0]
 
-        # 6. MoE Gating + Routing + GroupedMatmul + SwiGLU + Unpermute
+        # 6. MoE Gating + Routing + GroupedMatmul + SwiGLU + Unpermute + Shared Expert
+        t_moe0 = _ev(record)
         logits = torch.matmul(h2, st['gate_w'])
         weights, ids, _ = torch_npu.npu_moe_gating_top_k(
             x=logits,
@@ -322,26 +367,48 @@ def main():
         s_gate_up = torch.matmul(h2, st['shared_w13'])
         s_act = torch_npu.npu_swiglu(s_gate_up, dim=-1)
         shared_out = torch.matmul(s_act, st['shared_w2'])
+        out = res1 + moe_out + shared_out
+        t_end = _ev(record)
 
-        return res1 + moe_out + shared_out
+        if not record:
+            return out
+        events = {
+            'full_layer': (t0, t_end),
+            'sfa': (t_sfa0, t_sfa1),
+            'moe_and_shared': (t_moe0, t_end),
+        }
+        if args.include_indexer:
+            events.update({
+                'indexer_total': (t_idx0, t_idx_end),
+                'indexer_proj': (t_idx0, t_idx_proj),
+                'indexer_score': (t_idx_proj, t_idx_score),
+                'indexer_topk': (t_idx_score, t_idx_end),
+            })
+        return events
 
     with torch.inference_mode():
-        out = run_layer()
+        out = run_layer_with_events(record=False)
         torch.npu.synchronize()
         finite = bool(torch.isfinite(out.cpu().float()).all())
         print(f'[check] output shape={tuple(out.shape)} finite={finite}', flush=True)
-        timing = benchmark(torch, run_layer, args.warmup, args.repeat)
+        timing = benchmark_stages(torch, run_layer_with_events, args.warmup, args.repeat)
+        full_us = timing['full_layer_median_us']
         print(
-            f"[timing] full_layer event_median_us={timing['event_median_us']:.2f} "
-            f"wall_median_us={timing['wall_median_us']:.2f}",
+            f"[timing] full_layer={full_us:.2f} us (wall={timing['wall_median_us']:.2f} us)",
             flush=True,
         )
+        for key in ('indexer_total', 'indexer_proj', 'indexer_score', 'indexer_topk', 'sfa', 'moe_and_shared'):
+            mkey = f'{key}_median_us'
+            if mkey in timing:
+                val = timing[mkey]
+                print(f'  {key:<16s}: {val:8.2f} us ({100.0 * val / full_us:5.1f}%)', flush=True)
 
         report = {
             'device': torch.npu.get_device_name(device),
             'torch': str(torch.__version__),
             'torch_npu': getattr(torch_npu, '__version__', None),
             'cann_path': os.environ.get('ASCEND_TOOLKIT_HOME') or os.environ.get('ASCEND_HOME_PATH'),
+            'has_npu_lightning_indexer': has_npu_indexer,
             'config': {
                 'num_tokens': args.num_tokens,
                 'seq_kv': args.seq_kv,
@@ -349,6 +416,9 @@ def main():
                 'sparse_block_size': args.sparse_block_size,
                 'num_experts': args.num_experts,
                 'topk_experts': args.topk_experts,
+                'include_indexer': args.include_indexer,
+                'indexer_heads': args.indexer_heads,
+                'indexer_dim': args.indexer_dim,
                 'dtype': args.dtype,
             },
             'finite': finite,
@@ -376,7 +446,7 @@ def main():
                 experimental_config=exp_cfg,
                 on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(prof_dir)),
             ):
-                run_layer()
+                run_layer_with_events(record=False)
                 torch.npu.synchronize()
 
             csvs = sorted(prof_dir.rglob('kernel_details.csv'))
