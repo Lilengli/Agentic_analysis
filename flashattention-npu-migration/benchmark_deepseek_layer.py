@@ -103,7 +103,7 @@ def build_layer_state(torch, device, args, dtype):
         state['idx_q_w'] = alloc_weight(torch, (q_rank, h_i * d_i), dtype, device, 1.0 / math.sqrt(q_rank))
         state['idx_k_w'] = alloc_weight(torch, (h, d_i), dtype, device, 1.0 / math.sqrt(h))
         state['idx_w_w'] = alloc_weight(torch, (h, h_i), dtype, device, 1.0 / math.sqrt(h))
-        state['idx_k_cache'] = alloc_weight(torch, (t, args.seq_kv, d_i), dtype, device, 1.0 / math.sqrt(d_i))
+        state['idx_k_cache'] = alloc_weight(torch, (t, args.seq_kv, 1, d_i), dtype, device, 1.0 / math.sqrt(d_i))
 
     return state
 
@@ -200,6 +200,8 @@ def main():
     parser.add_argument('--routed-scaling-factor', type=float, default=2.5)
     parser.add_argument('--include-indexer', action='store_true',
                         help='Include DSA Lightning Indexer scoring + Top-K(topk_kv) before SparseFlashAttention')
+    parser.add_argument('--indexer-impl', choices=('fused', 'eager'), default='fused',
+                        help='fused: torch_npu.npu_lightning_indexer; eager: unfused bmm+relu+bmm+topk')
     parser.add_argument('--indexer-heads', type=int, default=64)
     parser.add_argument('--indexer-dim', type=int, default=128)
     parser.add_argument('--dtype', choices=('bf16', 'fp16'), default='bf16')
@@ -260,22 +262,39 @@ def main():
         q_rope = torch.matmul(q_c, st['q_b_rope_w']).reshape(args.num_tokens, 1, args.num_heads, args.rope_dim)
         _kv_new = torch.matmul(h1, st['kv_a_w'])
 
-        # 2.5 Optional DSA Lightning Indexer (proj + score + topk)
+        # 2.5 Optional DSA Lightning Indexer (proj + fused or eager score/topk)
         t_idx0 = _ev(record)
         if args.include_indexer:
-            q_idx = torch.matmul(q_c, st['idx_q_w']).reshape(args.num_tokens, args.indexer_heads, args.indexer_dim)
+            q_idx = torch.matmul(q_c, st['idx_q_w'])
             w_idx = torch.matmul(h1, st['idx_w_w'])  # [B, H_I]
             _k_idx_new = torch.matmul(h1, st['idx_k_w'])
             t_idx_proj = _ev(record)
-            dots = torch.bmm(q_idx, st['idx_k_cache'].transpose(1, 2))  # [B, H_I, seq_kv]
-            scores = torch.bmm(w_idx.unsqueeze(1), torch.relu(dots)).squeeze(1)  # [B, seq_kv]
-            t_idx_score = _ev(record)
-            sparse_indices = (
-                torch.topk(scores.float(), k=args.topk_kv, dim=-1, sorted=False)
-                .indices.to(torch.int32)
-                .reshape(args.num_tokens, 1, 1, args.topk_kv)
-            )
-            t_idx_end = _ev(record)
+            if args.indexer_impl == 'fused':
+                q_idx_bsnd = q_idx.reshape(args.num_tokens, 1, args.indexer_heads, args.indexer_dim)
+                w_idx_bsn = w_idx.reshape(args.num_tokens, 1, args.indexer_heads)
+                sparse_indices = torch_npu.npu_lightning_indexer(
+                    q_idx_bsnd,
+                    st['idx_k_cache'],
+                    w_idx_bsn,
+                    layout_query='BSND',
+                    layout_key='BSND',
+                    sparse_count=args.topk_kv,
+                    sparse_mode=0,
+                    return_value=False,
+                )[0]
+                t_idx_score = _ev(record)
+                t_idx_end = t_idx_score
+            else:
+                q_idx_3d = q_idx.reshape(args.num_tokens, args.indexer_heads, args.indexer_dim)
+                dots = torch.bmm(q_idx_3d, st['idx_k_cache'].squeeze(2).transpose(1, 2))  # [B, H_I, seq_kv]
+                scores = torch.bmm(w_idx.unsqueeze(1), torch.relu(dots)).squeeze(1)  # [B, seq_kv]
+                t_idx_score = _ev(record)
+                sparse_indices = (
+                    torch.topk(scores.float(), k=args.topk_kv, dim=-1, sorted=False)
+                    .indices.to(torch.int32)
+                    .reshape(args.num_tokens, 1, 1, args.topk_kv)
+                )
+                t_idx_end = _ev(record)
         else:
             sparse_indices = st['sparse_indices']
             t_idx_proj = t_idx_score = t_idx_end = t_idx0
@@ -378,12 +397,13 @@ def main():
             'moe_and_shared': (t_moe0, t_end),
         }
         if args.include_indexer:
-            events.update({
-                'indexer_total': (t_idx0, t_idx_end),
-                'indexer_proj': (t_idx0, t_idx_proj),
-                'indexer_score': (t_idx_proj, t_idx_score),
-                'indexer_topk': (t_idx_score, t_idx_end),
-            })
+            events['indexer_total'] = (t_idx0, t_idx_end)
+            events['indexer_proj'] = (t_idx0, t_idx_proj)
+            if args.indexer_impl == 'fused':
+                events['indexer_fused'] = (t_idx_proj, t_idx_end)
+            else:
+                events['indexer_score'] = (t_idx_proj, t_idx_score)
+                events['indexer_topk'] = (t_idx_score, t_idx_end)
         return events
 
     with torch.inference_mode():
@@ -397,7 +417,15 @@ def main():
             f"[timing] full_layer={full_us:.2f} us (wall={timing['wall_median_us']:.2f} us)",
             flush=True,
         )
-        for key in ('indexer_total', 'indexer_proj', 'indexer_score', 'indexer_topk', 'sfa', 'moe_and_shared'):
+        for key in (
+            'indexer_total',
+            'indexer_proj',
+            'indexer_fused',
+            'indexer_score',
+            'indexer_topk',
+            'sfa',
+            'moe_and_shared',
+        ):
             mkey = f'{key}_median_us'
             if mkey in timing:
                 val = timing[mkey]
