@@ -63,6 +63,10 @@ def build_shrunk_model_dir(meta_dir: Path, work_dir: Path, num_layers: int, stri
     cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
     orig_layers = cfg.get('num_hidden_layers')
     cfg['num_hidden_layers'] = num_layers
+    if 'compress_ratios' in cfg and isinstance(cfg['compress_ratios'], list):
+        cfg['compress_ratios'] = cfg['compress_ratios'][:num_layers]
+    if 'num_hash_layers' in cfg and cfg['num_hash_layers'] > num_layers:
+        cfg['num_hash_layers'] = min(1, num_layers)
     if 'first_k_dense_replace' in cfg and cfg['first_k_dense_replace'] >= num_layers:
         cfg['first_k_dense_replace'] = min(1, max(0, num_layers - 1))
     if 'num_nextn_predict_layers' in cfg:
@@ -189,6 +193,8 @@ def main():
     parser.add_argument('--prompt-len', type=int, default=4096)
     parser.add_argument('--decode-steps', type=int, default=16)
     parser.add_argument('--gpu-mem-util', type=float, default=0.85)
+    parser.add_argument('--enforce-eager', action='store_true',
+                        help='Disable ACL Graph capture (useful to isolate capture_model errors)')
     parser.add_argument('--prof-dir', type=Path, default=Path('prof_vllm_dsv4_tp4'))
     parser.add_argument('--parse-only', action='store_true',
                         help='Skip vLLM run and only parse existing --prof-dir')
@@ -225,8 +231,11 @@ def main():
         block_size=args.block_size,
         gpu_memory_utilization=args.gpu_mem_util,
         tokenizer_mode='deepseek_v4',
-        compilation_config={'cudagraph_mode': 'FULL_DECODE_ONLY'},
     )
+    if args.enforce_eager:
+        llm_kwargs['enforce_eager'] = True
+    else:
+        llm_kwargs['compilation_config'] = {'cudagraph_mode': 'FULL_DECODE_ONLY'}
     if args.quant == 'ascend':
         llm_kwargs['quantization'] = 'ascend'
     else:
