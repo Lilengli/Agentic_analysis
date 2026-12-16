@@ -66,7 +66,10 @@ def run_eval_worker(args):
         perf = run_performance_single(task_obj, idx=0)
         out['perf_success'] = bool(perf and perf.success)
         if perf and perf.results_dict:
-            out['perf_rows'] = {str(k): list(v) if isinstance(v, tuple) else v for k, v in perf.results_dict.items()}
+            if isinstance(perf.results_dict, dict):
+                out['perf_rows'] = {str(k): list(v) if isinstance(v, tuple) else v for k, v in perf.results_dict.items()}
+            else:
+                out['perf_rows'] = perf.results_dict
         out['perf_log'] = perf.log_file if perf else task_obj.eval_perf_log_path
 
     Path(args.worker_out).write_text(json.dumps(out, indent=2, default=str), encoding='utf-8')
@@ -228,7 +231,11 @@ def main():
             if args.skip_perf:
                 cmd.append('--skip-perf')
 
-            proc = subprocess.run(cmd, env=env, text=True)
+            try:
+                proc = subprocess.run(cmd, env=env, text=True, timeout=180)
+            except subprocess.TimeoutExpired:
+                print(f'  EVAL {t.op_name:<16}: TIMEOUT (>180s)', flush=True)
+                continue
             if proc.returncode != 0 or not worker_out.is_file():
                 print(f'  EVAL {t.op_name:<16}: WORKER CRASHED (rc={proc.returncode})', flush=True)
                 continue

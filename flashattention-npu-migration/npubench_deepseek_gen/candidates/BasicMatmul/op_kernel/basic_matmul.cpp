@@ -39,6 +39,5 @@ extern "C" __global__ __aicore__ void basic_matmul(
         mm.SetTensorA(aGm[static_cast<uint64_t>(mStart) * tilingData.K]);
         mm.SetTensorB(bGm[nStart]);
         mm.IterateAll(cGm[static_cast<uint64_t>(mStart) * tilingData.N + nStart]);
-        mm.End();
     }
 }
