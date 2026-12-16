@@ -195,8 +195,10 @@ def main():
     parser.add_argument('--gpu-mem-util', type=float, default=0.85)
     parser.add_argument('--enforce-eager', action='store_true',
                         help='Disable ACL Graph capture (useful to isolate capture_model errors)')
-    parser.add_argument('--olora-tp', type=int, default=None,
-                        help='Set finegrained_tp_config.olora_tensor_parallel_size (default: same as --tp; avoids 3D dummy wo_a bug)')
+    parser.add_argument('--olora-tp', type=int, default=1,
+                        help='Set finegrained_tp_config.olora_tensor_parallel_size (default: 1)')
+    parser.add_argument('--tokenizer-mode', type=str, default='auto',
+                        help='vLLM tokenizer_mode (auto, or deepseek_v4 for DeepSeek-V4)')
     parser.add_argument('--prof-dir', type=Path, default=Path('prof_vllm_dsv4_tp4'))
     parser.add_argument('--parse-only', action='store_true',
                         help='Skip vLLM run and only parse existing --prof-dir')
@@ -232,13 +234,12 @@ def main():
         max_num_batched_tokens=max(args.batch * args.prompt_len, 8192),
         block_size=args.block_size,
         gpu_memory_utilization=args.gpu_mem_util,
-        tokenizer_mode='deepseek_v4',
+        tokenizer_mode=args.tokenizer_mode,
     )
-    olora_tp = args.tp if args.olora_tp is None else args.olora_tp
-    if olora_tp > 1:
+    if args.olora_tp > 1:
         llm_kwargs['additional_config'] = {
             'finegrained_tp_config': {
-                'olora_tensor_parallel_size': olora_tp,
+                'olora_tensor_parallel_size': args.olora_tp,
             }
         }
     if args.enforce_eager:
