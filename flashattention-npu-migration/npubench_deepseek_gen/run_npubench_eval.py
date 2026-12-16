@@ -61,6 +61,10 @@ def main():
     old_cwd = os.getcwd()
     os.chdir(npubench_dir)
 
+    # NPUKernelBench's framework.kernel_gen_config parses sys.argv on import;
+    # clear CLI flags before importing so it uses base_config.yaml cleanly.
+    sys.argv = [sys.argv[0]]
+
     from framework.kernel_gen_config import config
     from framework.task_object import TaskObject
     from framework.batch_compile import batch_compile
