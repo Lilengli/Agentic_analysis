@@ -232,7 +232,7 @@ def run_op_worker(args):
                 q_nope_4d, kv_nope_flat, kv_nope_flat, sparse_idx,
                 scale_value=scale, sparse_block_size=1,
                 query_rope=q_rope_4d, key_rope=kv_rope_flat,
-                layout_query='BSND', layout_kv='BSND', sparse_mode=3,
+                layout_query='BSND', layout_kv='BSND', sparse_mode=3, attention_mode=2,
             )[0].squeeze(1),
             lambda: kernel_gen_ops.mla(q_nope, q_rope, kv_nope, kv_rope, block_tables, q_lens, k_lens),
         )
