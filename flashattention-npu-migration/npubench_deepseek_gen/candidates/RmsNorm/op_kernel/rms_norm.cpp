@@ -8,12 +8,13 @@ public:
     __aicore__ inline RmsNormKernel() {}
 
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADDR rstd,
-                                uint32_t numRows, uint32_t rowLen, float epsilon,
+                                uint32_t numRows, uint32_t rowLen, float epsilon, float invRowLen,
                                 uint32_t tileLen, uint32_t usedCores)
     {
         numRows_ = numRows;
         rowLen_ = rowLen;
         epsilon_ = epsilon;
+        invRowLen_ = invRowLen;
         tileLen_ = tileLen;
         usedCores_ = usedCores;
 
@@ -103,7 +104,7 @@ public:
                 sumSq += tmp.GetValue(0);
             }
 
-            float meanSq = sumSq / static_cast<float>(rowLen_);
+            float meanSq = sumSq * invRowLen_;
             float invRms = 1.0f / sqrt(meanSq + epsilon_);
             rstdGm_.SetValue(row, invRms);
 
@@ -132,6 +133,7 @@ private:
     uint32_t numRows_{0}, rowLen_{0}, tileLen_{0}, usedCores_{1};
     uint32_t startRow_{0}, endRow_{0};
     float epsilon_{1e-6f};
+    float invRowLen_{1.0f};
 };
 
 template <typename XT, typename GT>
@@ -139,7 +141,7 @@ __aicore__ inline void LaunchRmsNorm(GM_ADDR x, GM_ADDR gamma, GM_ADDR y, GM_ADD
                                      const RmsNormTilingData &t)
 {
     RmsNormKernel<XT, GT> op;
-    op.Init(x, gamma, y, rstd, t.numRows, t.rowLen, t.epsilon, t.tileLen, t.usedCores);
+    op.Init(x, gamma, y, rstd, t.numRows, t.rowLen, t.epsilon, t.invRowLen, t.tileLen, t.usedCores);
     op.Process();
 }
 

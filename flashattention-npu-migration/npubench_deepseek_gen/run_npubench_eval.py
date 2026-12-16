@@ -57,32 +57,61 @@ def main():
                 os.environ['ASCEND_HOME_PATH'] = cand
                 break
 
+    if args.work_dir.exists():
+        shutil.rmtree(args.work_dir)
+    args.work_dir.mkdir(parents=True)
+
+    # Write a dedicated YAML config so spawned worker processes also see dynamic-shape mode & work_dir.
+    cfg_yaml = args.work_dir / 'eval_config.yaml'
+    cfg_yaml.write_text(
+        f'run_dir: "{(args.work_dir / "runs").resolve()}"\n'
+        f'src_dir: "src"\n'
+        f'log_dir: "log"\n'
+        f'build_dir: "build"\n'
+        f'encoding: "utf-8"\n'
+        f'n_sample: 1\n'
+        f'n_case: 1\n'
+        f'show_result_log_file: False\n'
+        f'static_shape_mode: False\n'
+        f'kernel_only_mode: True\n'
+        f'chat:\n'
+        f'  active: False\n'
+        f'  num_processes: 1\n'
+        f'  timeout: 600\n'
+        f'compile:\n'
+        f'  mode: "msopgen"\n'
+        f'  common_dir: "{(npubench_dir / "libs/common_include").resolve()}"\n'
+        f'  timeout: 400\n'
+        f'  num_processes: 4\n'
+        f'eval:\n'
+        f'  verbose: True\n'
+        f'  gpu_devices: [{args.device}]\n'
+        f'  num_perf_trials: 100\n'
+        f'  num_correct_trials: 1\n'
+        f'  max_rel_error: 0.001\n'
+        f'  max_abs_error: 0.001\n'
+        f'  timeout_perf: 120\n'
+        f'  timeout_precision: 300\n',
+        encoding='utf-8',
+    )
+
     sys.path.insert(0, str(npubench_dir))
     old_cwd = os.getcwd()
     os.chdir(npubench_dir)
 
-    # NPUKernelBench's framework.kernel_gen_config parses sys.argv on import;
-    # clear CLI flags before importing so it uses base_config.yaml cleanly.
-    sys.argv = [sys.argv[0]]
+    # Pass -config + -test_mode dynamic so both parent and multiprocessing workers load identical config.
+    sys.argv = [
+        sys.argv[0],
+        '-config', str(cfg_yaml.resolve()),
+        '-test_mode', 'dynamic',
+        '-template_mode', 'kernel_only',
+    ]
 
     from framework.kernel_gen_config import config
     from framework.task_object import TaskObject
     from framework.batch_compile import batch_compile
     from framework.batch_precision_eval import batch_precision_test
     from framework.batch_performance_eval import batch_performance_test
-
-    if args.work_dir.exists():
-        shutil.rmtree(args.work_dir)
-    args.work_dir.mkdir(parents=True)
-
-    # Configure NPUKernelBench to compile our candidate question/{op_host,op_kernel} directly
-    config.chat.active = False
-    config.kernel_only_mode = True
-    config.static_shape_mode = False
-    config.show_result_log_file = False
-    config.run_dir = str((args.work_dir / 'runs').resolve())
-    config.compile.common_dir = str((npubench_dir / 'libs/common_include').resolve())
-    config.eval.gpu_devices = [args.device]
 
     task_objs = []
     for op in args.ops:

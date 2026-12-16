@@ -12,6 +12,7 @@ BEGIN_TILING_DATA_DEF(RmsNormTilingData)
     TILING_DATA_FIELD_DEF(uint32_t, xDtype);      // 0: fp16, 1: bf16, 2: fp32
     TILING_DATA_FIELD_DEF(uint32_t, gammaDtype);  // 0: fp16, 1: bf16, 2: fp32
     TILING_DATA_FIELD_DEF(float, epsilon);
+    TILING_DATA_FIELD_DEF(float, invRowLen);
     TILING_DATA_FIELD_DEF(uint32_t, tileLen);
     TILING_DATA_FIELD_DEF(uint32_t, usedCores);
 END_TILING_DATA_DEF;
@@ -71,6 +72,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     tiling.set_xDtype(xDt);
     tiling.set_gammaDtype(gDt);
     tiling.set_epsilon(eps);
+    tiling.set_invRowLen(rowLen64 > 0 ? (1.0f / static_cast<float>(rowLen64)) : 0.0f);
     tiling.set_tileLen(kTileLen);
     tiling.set_usedCores(usedCores);
 

@@ -1,7 +1,7 @@
 #include "register/op_def_registry.h"
 #include "register/tilingdata_base.h"
 #include "tiling/platform/platform_ascendc.h"
-#include "lib/tiling_api.h"
+#include "tiling/tiling_api.h"
 #include <algorithm>
 #include <cstdint>
 
