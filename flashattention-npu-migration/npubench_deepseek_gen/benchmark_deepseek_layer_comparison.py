@@ -230,10 +230,10 @@ def run_op_worker(args):
             f'mla_decode_kv{s_kv}', 1,
             lambda: torch_npu.npu_sparse_flash_attention(
                 q_nope_4d, kv_nope_flat, kv_nope_flat, sparse_idx,
-                scale_value=scale, sparse_block_size=1, sparse_block_count=s_kv,
+                scale_value=scale, sparse_block_size=1,
                 query_rope=q_rope_4d, key_rope=kv_rope_flat,
                 layout_query='BSND', layout_kv='BSND', sparse_mode=3,
-            ).squeeze(1),
+            )[0].squeeze(1),
             lambda: kernel_gen_ops.mla(q_nope, q_rope, kv_nope, kv_rope, block_tables, q_lens, k_lens),
         )
 
