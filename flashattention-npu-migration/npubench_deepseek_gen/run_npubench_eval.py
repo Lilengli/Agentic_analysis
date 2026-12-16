@@ -61,8 +61,9 @@ def main():
         shutil.rmtree(args.work_dir)
     args.work_dir.mkdir(parents=True)
 
-    # Write a dedicated YAML config so spawned worker processes also see dynamic-shape mode & work_dir.
-    cfg_yaml = args.work_dir / 'eval_config.yaml'
+    # Write a dedicated YAML config inside npubench_dir (kernel_gen_config.py joins relative to repo root).
+    cfg_name = '.deepseek_eval_config.yaml'
+    cfg_yaml = npubench_dir / cfg_name
     cfg_yaml.write_text(
         f'run_dir: "{(args.work_dir / "runs").resolve()}"\n'
         f'src_dir: "src"\n'
@@ -102,7 +103,7 @@ def main():
     # Pass -config + -test_mode dynamic so both parent and multiprocessing workers load identical config.
     sys.argv = [
         sys.argv[0],
-        '-config', str(cfg_yaml.resolve()),
+        '-config', cfg_name,
         '-test_mode', 'dynamic',
         '-template_mode', 'kernel_only',
     ]
