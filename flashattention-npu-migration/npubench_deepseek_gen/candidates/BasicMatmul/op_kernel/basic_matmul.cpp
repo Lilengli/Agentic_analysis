@@ -6,13 +6,7 @@ using namespace AscendC;
 extern "C" __global__ __aicore__ void basic_matmul(
     GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR workspace, GM_ADDR tiling)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     GET_TILING_DATA(tilingData, tiling);
-
-    uint32_t coreIdx = GetBlockIdx();
-    if (coreIdx >= tilingData.usedCores) {
-        return;
-    }
 
     TPipe pipe;
     using AType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
@@ -21,13 +15,19 @@ extern "C" __global__ __aicore__ void basic_matmul(
     matmul::Matmul<AType, BType, CType> mm;
     REGIST_MATMUL_OBJ(&pipe, GetSysWorkSpacePtr(), mm, &tilingData.cubeTilingData);
 
+    uint32_t coreIdx = GetBlockIdx();
+    uint32_t totalWorkers = tilingData.usedCores * 2;
+    if (coreIdx >= totalWorkers) {
+        return;
+    }
+
     GlobalTensor<half> aGm, bGm, cGm;
     aGm.SetGlobalBuffer((__gm__ half *)a, static_cast<uint64_t>(tilingData.M) * tilingData.K);
     bGm.SetGlobalBuffer((__gm__ half *)b, static_cast<uint64_t>(tilingData.K) * tilingData.N);
     cGm.SetGlobalBuffer((__gm__ half *)c, static_cast<uint64_t>(tilingData.M) * tilingData.N);
 
     uint32_t totalTiles = tilingData.mTiles * tilingData.nTiles;
-    for (uint32_t tileIdx = coreIdx; tileIdx < totalTiles; tileIdx += tilingData.usedCores) {
+    for (uint32_t tileIdx = coreIdx; tileIdx < totalTiles; tileIdx += totalWorkers) {
         uint32_t mIdx = tileIdx / tilingData.nTiles;
         uint32_t nIdx = tileIdx % tilingData.nTiles;
         uint32_t mStart = mIdx * tilingData.tileM;
