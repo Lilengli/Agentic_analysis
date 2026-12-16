@@ -195,6 +195,8 @@ def main():
     parser.add_argument('--gpu-mem-util', type=float, default=0.85)
     parser.add_argument('--enforce-eager', action='store_true',
                         help='Disable ACL Graph capture (useful to isolate capture_model errors)')
+    parser.add_argument('--olora-tp', type=int, default=None,
+                        help='Set finegrained_tp_config.olora_tensor_parallel_size (default: same as --tp; avoids 3D dummy wo_a bug)')
     parser.add_argument('--prof-dir', type=Path, default=Path('prof_vllm_dsv4_tp4'))
     parser.add_argument('--parse-only', action='store_true',
                         help='Skip vLLM run and only parse existing --prof-dir')
@@ -232,6 +234,13 @@ def main():
         gpu_memory_utilization=args.gpu_mem_util,
         tokenizer_mode='deepseek_v4',
     )
+    olora_tp = args.tp if args.olora_tp is None else args.olora_tp
+    if olora_tp > 1:
+        llm_kwargs['additional_config'] = {
+            'finegrained_tp_config': {
+                'olora_tensor_parallel_size': olora_tp,
+            }
+        }
     if args.enforce_eager:
         llm_kwargs['enforce_eager'] = True
     else:
