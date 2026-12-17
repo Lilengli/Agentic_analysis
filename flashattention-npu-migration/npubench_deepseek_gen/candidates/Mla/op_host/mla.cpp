@@ -90,11 +90,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         cu += qLens[i];
     }
 
-    // Tile across heads in chunks of 32 so:
-    //  - 16 requests x 4 head chunks = 64 tasks -> saturates all 24 AIC + 48 AIV
-    //  - Per-worker O_acc [32, 512] FP32 = 64 KB stays UB-resident across all KV blocks
-    //  - Per-worker L2 relay workspace = 104 KB (48 workers = 5.0 MB << 192 MB L2)
-    uint32_t headChunk = std::min<uint32_t>(32, numHeads);
+    // Tile across heads in chunks of 16 so:
+    //  - 16 requests x 8 head chunks = 128 tasks across 48 workers -> max 48 heads/worker (-25% vs 64)
+    //  - Per-worker O_acc [16, 512] FP32 = 32 KB + full O_row [16, 512] = 32 KB -> 1-shot burst DataCopy!
+    //  - Per-worker L2 relay workspace = 52 KB (48 workers = 2.5 MB << 192 MB L2)
+    uint32_t headChunk = std::min<uint32_t>(16, numHeads);
     uint32_t headChunks = (numHeads + headChunk - 1) / headChunk;
     uint64_t totalTasks = static_cast<uint64_t>(totalQ) * headChunks;
 

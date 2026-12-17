@@ -39,12 +39,27 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
 
-    uint32_t tileM = std::min<uint32_t>(128, M);
-    uint32_t tileN = std::min<uint32_t>(128, N);
-    uint32_t mTiles = (M + tileM - 1) / tileM;
-    uint32_t nTiles = (N + tileN - 1) / tileN;
+    // Hardware-aware wave-balanced tiling for small-M LLM decode projections:
+    // Target ~aicNum tiles (1 clean wave across all 24 AICs, zero wave-tail penalty)
+    // and shrink tileN down to 16/32/64 for narrow N (e.g. N=64, 576, 1536) so we don't idle 20/24 cores.
+    uint32_t tileM = std::min<uint32_t>(128U, M);
+    uint32_t mTiles = (M + tileM - 1U) / tileM;
+    uint32_t tileN = std::min<uint32_t>(128U, N);
+    if (mTiles < aicNum && N >= 16U) {
+        uint32_t targetNTiles = (aicNum + mTiles - 1U) / mTiles;
+        uint32_t rawTileN = (N + targetNTiles - 1U) / targetNTiles;
+        uint32_t alignedTileN = ((rawTileN + 15U) / 16U) * 16U;
+        if (alignedTileN < 16U) {
+            alignedTileN = 16U;
+        }
+        if (alignedTileN > 512U) {
+            alignedTileN = 512U;
+        }
+        tileN = std::min<uint32_t>(alignedTileN, N);
+    }
+    uint32_t nTiles = (N + tileN - 1U) / tileN;
     uint32_t totalTiles = mTiles * nTiles;
-    uint32_t usedCores = std::min<uint32_t>(aicNum, std::max<uint32_t>(1, totalTiles));
+    uint32_t usedCores = std::min<uint32_t>(aicNum, std::max<uint32_t>(1U, totalTiles));
 
     matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
     cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);

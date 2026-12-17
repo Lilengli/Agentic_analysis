@@ -27,6 +27,30 @@ extern "C" __global__ __aicore__ void basic_matmul(
     cGm.SetGlobalBuffer((__gm__ half *)c, static_cast<uint64_t>(tilingData.M) * tilingData.N);
 
     uint32_t totalTiles = tilingData.mTiles * tilingData.nTiles;
+    // When totalTiles <= usedCores (1-wave exact mapping), map 1 tile per AIC (even AIV subcore only)
+    // so all 24 AICs run in lockstep without 2 AIVs contending on the same AIC.
+    if (totalTiles <= tilingData.usedCores) {
+        if ((coreIdx & 1U) != 0U) {
+            return;
+        }
+        uint32_t aicIdx = coreIdx >> 1U;
+        if (aicIdx >= totalTiles) {
+            return;
+        }
+        uint32_t mIdx = aicIdx / tilingData.nTiles;
+        uint32_t nIdx = aicIdx % tilingData.nTiles;
+        uint32_t mStart = mIdx * tilingData.tileM;
+        uint32_t nStart = nIdx * tilingData.tileN;
+        uint32_t curM = (mStart + tilingData.tileM <= tilingData.M) ? tilingData.tileM : (tilingData.M - mStart);
+        uint32_t curN = (nStart + tilingData.tileN <= tilingData.N) ? tilingData.tileN : (tilingData.N - nStart);
+
+        mm.SetTail(curM, curN, tilingData.K);
+        mm.SetTensorA(aGm[static_cast<uint64_t>(mStart) * tilingData.K]);
+        mm.SetTensorB(bGm[nStart]);
+        mm.IterateAll(cGm[static_cast<uint64_t>(mStart) * tilingData.N + nStart]);
+        return;
+    }
+
     for (uint32_t tileIdx = coreIdx; tileIdx < totalTiles; tileIdx += totalWorkers) {
         uint32_t mIdx = tileIdx / tilingData.nTiles;
         uint32_t nIdx = tileIdx % tilingData.nTiles;
