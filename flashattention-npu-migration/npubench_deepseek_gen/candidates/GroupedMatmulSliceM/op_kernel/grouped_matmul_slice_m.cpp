@@ -20,6 +20,8 @@ extern "C" __global__ __aicore__ void grouped_matmul_slice_m(
     if (coreIdx >= totalWorkers) {
         return;
     }
+    // Distribute tiles evenly across all AIC cores first (sub0 of all 24 AICs, then sub1 of all 24 AICs)
+    uint32_t balancedIdx = (coreIdx & 1U) * tilingData.usedCores + (coreIdx >> 1U);
 
     GlobalTensor<half> aGm, bGm, cGm;
     GlobalTensor<int64_t> gGm;
@@ -48,7 +50,7 @@ extern "C" __global__ __aicore__ void grouped_matmul_slice_m(
             uint64_t mOff = mIdx * tileM;
             uint32_t curM = (mOff + tileM <= mGroup) ? tileM : static_cast<uint32_t>(mGroup - mOff);
             for (uint32_t nIdx = 0; nIdx < nTiles; ++nIdx) {
-                if ((globalTileIdx % totalWorkers) == coreIdx) {
+                if ((globalTileIdx % totalWorkers) == balancedIdx) {
                     uint32_t nOff = nIdx * tileN;
                     uint32_t curN = (nOff + tileN <= tilingData.N) ? tileN : (tilingData.N - nOff);
 

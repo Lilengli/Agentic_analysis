@@ -51,7 +51,8 @@ extern "C" __global__ __aicore__ void basic_matmul(
         return;
     }
 
-    for (uint32_t tileIdx = coreIdx; tileIdx < totalTiles; tileIdx += totalWorkers) {
+    uint32_t balancedIdx = (coreIdx & 1U) * tilingData.usedCores + (coreIdx >> 1U);
+    for (uint32_t tileIdx = balancedIdx; tileIdx < totalTiles; tileIdx += totalWorkers) {
         uint32_t mIdx = tileIdx / tilingData.nTiles;
         uint32_t nIdx = tileIdx % tilingData.nTiles;
         uint32_t mStart = mIdx * tilingData.tileM;

@@ -60,37 +60,40 @@ __aicore__ inline void RunMlaMix(
     pWs.SetGlobalBuffer((__gm__ T *)(myWs + sBytes * 2U), pBytes / sizeof(T));
     oTileWs.SetGlobalBuffer((__gm__ float *)(myWs + sBytes * 2U + pBytes), oBytes / sizeof(float));
 
-    // UB buffers (total ~106 KB < 192 KB for headChunk=16, blockSize=128, headSize=512):
-    //   oAccBuf:  16 * 512 * 4 = 32 KB (UB-resident across all KV blocks)
-    //   oRowBuf:  16 * 512 * 4 = 32 KB (1-shot burst load of entire O_tile!)
-    //   outRow:   16 * 512 * 2 = 16 KB (1-shot burst store of entire output chunk!)
-    //   sBuf1/2:  16 * 128 * 4 = 8 KB x 2 = 16 KB
-    //   pOutBuf:  16 * 128 * 2 = 4 KB
-    //   vec/work: 2 KB
-    TBuf<TPosition::VECCALC> oAccBuf, oRowBuf, sNopeBuf, sRopeBuf, pOutBuf, workBuf, outRowBuf;
+    // UB buffers (total ~172.5 KB < 192 KB for headChunk=64, blockSize=128, headSize=512):
+    //   oAccBuf:   64 * 512 * 4 = 128 KB (UB-resident across all KV blocks!)
+    //   sharedBuf: 40 KB reused cleanly across non-overlapping phases:
+    //     - Softmax (32-row half): sNope (16 KB) + sRope (16 KB) + pOut (8 KB) = 40 KB
+    //     - O_tile load (16-row chunk): oRow (32 KB) <= 40 KB
+    //     - Final store (32-row half): outRow (32 KB) <= 40 KB
+    //   vec/work:  4.5 KB
+    constexpr uint32_t kSoftmaxStep = 32U;
+    constexpr uint32_t kORowStep = 16U;
+    constexpr uint32_t kOutStoreStep = 32U;
+    constexpr uint32_t kSharedBytes = 40960U;  // 40 KB
+
+    TBuf<TPosition::VECCALC> oAccBuf, sharedBuf, workBuf;
     TBuf<TPosition::VECCALC> mOldBuf, mNewBuf, mRowBuf, lAccBuf, rowSumBuf, expInBuf, expOutBuf;
     pipe.InitBuffer(oAccBuf, t.headChunk * t.headSize * sizeof(float));
-    pipe.InitBuffer(oRowBuf, t.headChunk * t.headSize * sizeof(float));
-    pipe.InitBuffer(sNopeBuf, t.headChunk * t.blockSize * sizeof(float));
-    pipe.InitBuffer(sRopeBuf, t.headChunk * t.blockSize * sizeof(float));
-    pipe.InitBuffer(pOutBuf, t.headChunk * t.blockSize * sizeof(T));
+    pipe.InitBuffer(sharedBuf, kSharedBytes);
     pipe.InitBuffer(workBuf, 1024);
-    pipe.InitBuffer(outRowBuf, t.headChunk * t.headSize * sizeof(T));
-    pipe.InitBuffer(mOldBuf, 256);
-    pipe.InitBuffer(mNewBuf, 256);
-    pipe.InitBuffer(mRowBuf, 256);
-    pipe.InitBuffer(lAccBuf, 256);
-    pipe.InitBuffer(rowSumBuf, 256);
-    pipe.InitBuffer(expInBuf, 256);
-    pipe.InitBuffer(expOutBuf, 256);
+    pipe.InitBuffer(mOldBuf, 512);
+    pipe.InitBuffer(mNewBuf, 512);
+    pipe.InitBuffer(mRowBuf, 512);
+    pipe.InitBuffer(lAccBuf, 512);
+    pipe.InitBuffer(rowSumBuf, 512);
+    pipe.InitBuffer(expInBuf, 512);
+    pipe.InitBuffer(expOutBuf, 512);
 
     LocalTensor<float> oAcc = oAccBuf.Get<float>();
-    LocalTensor<float> oRow = oRowBuf.Get<float>();
-    LocalTensor<float> sNope = sNopeBuf.Get<float>();
-    LocalTensor<float> sRope = sRopeBuf.Get<float>();
-    LocalTensor<T> pOut = pOutBuf.Get<T>();
+    LocalTensor<float> sharedF = sharedBuf.Get<float>();
+    LocalTensor<T> sharedT = sharedBuf.Get<T>();
+    LocalTensor<float> sNope = sharedF[0];           // [0..4095]   = 16 KB (32 x 128 float)
+    LocalTensor<float> sRope = sharedF[4096];        // [4096..8191]= 16 KB (32 x 128 float)
+    LocalTensor<T> pOut = sharedT[16384];            // byte 32768..40959 = 8 KB (32 x 128 half/bf16)
+    LocalTensor<float> oRow = sharedF[0];            // [0..8191]   = 32 KB (16 x 512 float)
+    LocalTensor<T> outRow = sharedT[0];              // [0..16383]  = 32 KB (32 x 512 half/bf16)
     LocalTensor<float> work = workBuf.Get<float>();
-    LocalTensor<T> outRow = outRowBuf.Get<T>();
     LocalTensor<float> mOldVec = mOldBuf.Get<float>();
     LocalTensor<float> mNewVec = mNewBuf.Get<float>();
     LocalTensor<float> mRowVec = mRowBuf.Get<float>();
@@ -107,23 +110,27 @@ __aicore__ inline void RunMlaMix(
     event_t evVS = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_S));
     event_t evSV = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_V));
 
-    Duplicate(expIn, 0.0f, 16);
-    Duplicate(mRowVec, -1e30f, 16);
-    Duplicate(rowSumVec, 0.0f, 16);
+    Duplicate(expIn, 0.0f, 64);
+    Duplicate(mRowVec, -1e30f, 64);
+    Duplicate(rowSumVec, 0.0f, 64);
     SetFlag<HardEvent::V_S>(evVS);
     WaitFlag<HardEvent::V_S>(evVS);
 
-    float mNewArr[16];
-    float alphaArr[16];
-    float mOldTail[16];
-    float lAccTail[16];
-    float rowSumTail[16];
+    float mNewArr[64];
+    float alphaArr[64];
+    float mOldTail[32];
+    float lAccTail[32];
+    float rowSumTail[32];
 
     uint64_t totalTasks = static_cast<uint64_t>(t.totalQ) * t.headChunks;
     uint64_t kvBlockNopeStride = static_cast<uint64_t>(t.blockSize) * t.headSize;
     uint64_t kvBlockRopeStride = static_cast<uint64_t>(t.blockSize) * t.headSizeRope;
 
-    for (uint64_t taskIdx = workerIdx; taskIdx < totalTasks; taskIdx += totalWorkers) {
+    // Distribute tasks across ALL 24 AICs first (sub0 of AIC 0..23, then sub1 of AIC 0..23)
+    // so AIC 16..23 never sit idle when totalTasks < 48!
+    uint32_t balancedIdx = (workerIdx & 1U) * t.usedCores + (workerIdx >> 1U);
+
+    for (uint64_t taskIdx = balancedIdx; taskIdx < totalTasks; taskIdx += totalWorkers) {
         uint32_t qTok = static_cast<uint32_t>(taskIdx / t.headChunks);
         uint32_t hcIdx = static_cast<uint32_t>(taskIdx % t.headChunks);
         uint32_t hStart = hcIdx * t.headChunk;
@@ -140,8 +147,8 @@ __aicore__ inline void RunMlaMix(
         uint32_t numKvBlocks = (kLen + t.blockSize - 1U) / t.blockSize;
 
         Duplicate(oAcc, 0.0f, curH * t.headSize);
-        Duplicate(mOldVec, -1e30f, 16);
-        Duplicate(lAccVec, 0.0f, 16);
+        Duplicate(mOldVec, -1e30f, 64);
+        Duplicate(lAccVec, 0.0f, 64);
         PipeBarrier<PIPE_V>();
 
         uint64_t qBase = static_cast<uint64_t>(qTok) * t.numHeads + hStart;
@@ -168,116 +175,127 @@ __aicore__ inline void RunMlaMix(
             mmQkRope.SetTensorB(kRopeBlk, true);
             mmQkRope.IterateAll(sRopeWs);
 
-            // 3. AIV Vector: load S_nope & S_rope from L2 workspace, compute Online Softmax -> pWs
-            DataCopy(sNope, sNopeWs, curH * t.blockSize);
-            DataCopy(sRope, sRopeWs, curH * t.blockSize);
-            SetFlag<HardEvent::MTE2_V>(evMte2V);
-            WaitFlag<HardEvent::MTE2_V>(evMte2V);
+            // 3. AIV Vector: process Online Softmax in 32-row halves using 40 KB shared scratch -> pWs
+            for (uint32_t hOff = 0; hOff < curH; hOff += kSoftmaxStep) {
+                uint32_t halfH = (hOff + kSoftmaxStep <= curH) ? kSoftmaxStep : (curH - hOff);
+                uint32_t halfElems = halfH * t.blockSize;
 
-            Add(sNope, sNope, sRope, curH * t.blockSize);
-            PipeBarrier<PIPE_V>();
-            Muls(sNope, sNope, t.scale, curH * t.blockSize);
-            PipeBarrier<PIPE_V>();
+                DataCopy(sNope, sNopeWs[hOff * t.blockSize], halfElems);
+                DataCopy(sRope, sRopeWs[hOff * t.blockSize], halfElems);
+                SetFlag<HardEvent::MTE2_V>(evMte2V);
+                WaitFlag<HardEvent::MTE2_V>(evMte2V);
 
-            if (curS == 128U && t.blockSize == 128U) {
-                // Fast vectorized path: 1 single V_S flush for ALL curH rows (vs 2*curH flushes)!
-                BinaryRepeatParams foldParams(1, 1, 1, 8, 16, 16);
-                Max(sRope, sNope, sNope[64], 64, static_cast<uint8_t>(curH), foldParams);
+                Add(sNope, sNope, sRope, halfElems);
                 PipeBarrier<PIPE_V>();
-                WholeReduceMax<float>(mRowVec, sRope, 64, static_cast<int32_t>(curH), 1, 1, 8,
-                                      ReduceOrder::ORDER_ONLY_VALUE);
+                Muls(sNope, sNope, t.scale, halfElems);
                 PipeBarrier<PIPE_V>();
 
-                Max(mNewVec, mRowVec, mOldVec, 16);
-                PipeBarrier<PIPE_V>();
-                Sub(expIn, mOldVec, mNewVec, 16);
-                PipeBarrier<PIPE_V>();
-                Exp(expOut, expIn, 16);
-                PipeBarrier<PIPE_V>();
-                Adds(mOldVec, mNewVec, 0.0f, 16);
+                if (curS == 128U && t.blockSize == 128U) {
+                    BinaryRepeatParams foldParams(1, 1, 1, 8, 16, 16);
+                    Max(sRope, sNope, sNope[64], 64, static_cast<uint8_t>(halfH), foldParams);
+                    PipeBarrier<PIPE_V>();
+                    WholeReduceMax<float>(mRowVec[hOff], sRope, 64, static_cast<int32_t>(halfH), 1, 1, 8,
+                                          ReduceOrder::ORDER_ONLY_VALUE);
+                    PipeBarrier<PIPE_V>();
 
-                SetFlag<HardEvent::V_S>(evVS);
-                WaitFlag<HardEvent::V_S>(evVS);
-                for (uint32_t r = 0; r < curH; ++r) {
-                    mNewArr[r] = mNewVec.GetValue(r);
-                    alphaArr[r] = expOut.GetValue(r);
-                }
+                    Max(mNewVec[hOff], mRowVec[hOff], mOldVec[hOff], 32);
+                    PipeBarrier<PIPE_V>();
+                    Sub(expIn[hOff], mOldVec[hOff], mNewVec[hOff], 32);
+                    PipeBarrier<PIPE_V>();
+                    Exp(expOut[hOff], expIn[hOff], 32);
+                    PipeBarrier<PIPE_V>();
+                    Adds(mOldVec[hOff], mNewVec[hOff], 0.0f, 32);
 
-                for (uint32_t r = 0; r < curH; ++r) {
-                    Adds(sNope[r * 128U], sNope[r * 128U], -mNewArr[r], 128U);
-                }
-                PipeBarrier<PIPE_V>();
-                Exp(sNope, sNope, curH * 128U);
-                PipeBarrier<PIPE_V>();
-
-                Add(sRope, sNope, sNope[64], 64, static_cast<uint8_t>(curH), foldParams);
-                PipeBarrier<PIPE_V>();
-                WholeReduceSum<float>(rowSumVec, sRope, 64, static_cast<int32_t>(curH), 1, 1, 8);
-                PipeBarrier<PIPE_V>();
-
-                Mul(lAccVec, lAccVec, expOut, 16);
-                PipeBarrier<PIPE_V>();
-                Add(lAccVec, lAccVec, rowSumVec, 16);
-                PipeBarrier<PIPE_V>();
-
-                Cast(pOut, sNope, RoundMode::CAST_RINT, curH * 128U);
-                PipeBarrier<PIPE_V>();
-            } else {
-                // Exact tail-block path (curS < blockSize)
-                Duplicate(pOut, static_cast<T>(0), curH * t.blockSize);
-                SetFlag<HardEvent::V_S>(evVS);
-                WaitFlag<HardEvent::V_S>(evVS);
-                for (uint32_t r = 0; r < curH; ++r) {
-                    mOldTail[r] = mOldVec.GetValue(r);
-                    lAccTail[r] = lAccVec.GetValue(r);
-                }
-
-                for (uint32_t r = 0; r < curH; ++r) {
-                    LocalTensor<float> sRow = sNope[r * t.blockSize];
-                    ReduceMax(work, sRow, sRope[r * t.blockSize], curS, false);
                     SetFlag<HardEvent::V_S>(evVS);
                     WaitFlag<HardEvent::V_S>(evVS);
-                    float rowMax = work.GetValue(0);
-                    float mNew = (rowMax > mOldTail[r]) ? rowMax : mOldTail[r];
+                    for (uint32_t r = 0; r < halfH; ++r) {
+                        mNewArr[hOff + r] = mNewVec.GetValue(hOff + r);
+                        alphaArr[hOff + r] = expOut.GetValue(hOff + r);
+                    }
 
-                    expIn.SetValue(r, mOldTail[r] - mNew);
-                    mOldTail[r] = mNew;
+                    for (uint32_t r = 0; r < halfH; ++r) {
+                        Adds(sNope[r * 128U], sNope[r * 128U], -mNewArr[hOff + r], 128U);
+                    }
+                    PipeBarrier<PIPE_V>();
+                    Exp(sNope, sNope, halfElems);
+                    PipeBarrier<PIPE_V>();
 
-                    Adds(sRow, sRow, -mNew, curS);
+                    Add(sRope, sNope, sNope[64], 64, static_cast<uint8_t>(halfH), foldParams);
                     PipeBarrier<PIPE_V>();
-                    Exp(sRow, sRow, curS);
+                    WholeReduceSum<float>(rowSumVec[hOff], sRope, 64, static_cast<int32_t>(halfH), 1, 1, 8);
                     PipeBarrier<PIPE_V>();
-                    ReduceSum(work, sRow, sRope[r * t.blockSize], curS);
+
+                    Mul(lAccVec[hOff], lAccVec[hOff], expOut[hOff], 32);
+                    PipeBarrier<PIPE_V>();
+                    Add(lAccVec[hOff], lAccVec[hOff], rowSumVec[hOff], 32);
+                    PipeBarrier<PIPE_V>();
+
+                    Cast(pOut, sNope, RoundMode::CAST_RINT, halfElems);
+                    PipeBarrier<PIPE_V>();
+                } else {
+                    Duplicate(pOut, static_cast<T>(0), halfElems);
                     SetFlag<HardEvent::V_S>(evVS);
                     WaitFlag<HardEvent::V_S>(evVS);
-                    rowSumTail[r] = work.GetValue(0);
+                    for (uint32_t r = 0; r < halfH; ++r) {
+                        mOldTail[r] = mOldVec.GetValue(hOff + r);
+                        lAccTail[r] = lAccVec.GetValue(hOff + r);
+                    }
 
-                    Cast(pOut[r * t.blockSize], sRow, RoundMode::CAST_RINT, curS);
-                    PipeBarrier<PIPE_V>();
+                    for (uint32_t r = 0; r < halfH; ++r) {
+                        LocalTensor<float> sRow = sNope[r * t.blockSize];
+                        ReduceMax(work, sRow, sRope[r * t.blockSize], curS, false);
+                        SetFlag<HardEvent::V_S>(evVS);
+                        WaitFlag<HardEvent::V_S>(evVS);
+                        float rowMax = work.GetValue(0);
+                        float mNew = (rowMax > mOldTail[r]) ? rowMax : mOldTail[r];
+
+                        expIn.SetValue(hOff + r, mOldTail[r] - mNew);
+                        mOldTail[r] = mNew;
+
+                        Adds(sRow, sRow, -mNew, curS);
+                        PipeBarrier<PIPE_V>();
+                        Exp(sRow, sRow, curS);
+                        PipeBarrier<PIPE_V>();
+                        ReduceSum(work, sRow, sRope[r * t.blockSize], curS);
+                        SetFlag<HardEvent::V_S>(evVS);
+                        WaitFlag<HardEvent::V_S>(evVS);
+                        rowSumTail[r] = work.GetValue(0);
+
+                        Cast(pOut[r * t.blockSize], sRow, RoundMode::CAST_RINT, curS);
+                        PipeBarrier<PIPE_V>();
+                    }
+
+                    SetFlag<HardEvent::S_V>(evSV);
+                    WaitFlag<HardEvent::S_V>(evSV);
+                    Exp(expOut[hOff], expIn[hOff], 32);
+                    SetFlag<HardEvent::V_S>(evVS);
+                    WaitFlag<HardEvent::V_S>(evVS);
+                    for (uint32_t r = 0; r < halfH; ++r) {
+                        float alpha = expOut.GetValue(hOff + r);
+                        alphaArr[hOff + r] = alpha;
+                        lAccTail[r] = lAccTail[r] * alpha + rowSumTail[r];
+                        mOldVec.SetValue(hOff + r, mOldTail[r]);
+                        lAccVec.SetValue(hOff + r, lAccTail[r]);
+                    }
+                    SetFlag<HardEvent::S_V>(evSV);
+                    WaitFlag<HardEvent::S_V>(evSV);
                 }
 
-                SetFlag<HardEvent::S_V>(evSV);
-                WaitFlag<HardEvent::S_V>(evSV);
-                Exp(expOut, expIn, 16);
-                SetFlag<HardEvent::V_S>(evVS);
-                WaitFlag<HardEvent::V_S>(evVS);
-                for (uint32_t r = 0; r < curH; ++r) {
-                    float alpha = expOut.GetValue(r);
-                    alphaArr[r] = alpha;
-                    lAccTail[r] = lAccTail[r] * alpha + rowSumTail[r];
-                    mOldVec.SetValue(r, mOldTail[r]);
-                    lAccVec.SetValue(r, lAccTail[r]);
+                SetFlag<HardEvent::V_MTE3>(evVMte3);
+                WaitFlag<HardEvent::V_MTE3>(evVMte3);
+                DataCopy(pWs[hOff * t.blockSize], pOut, halfElems);
+                if (hOff + kSoftmaxStep < curH) {
+                    SetFlag<HardEvent::MTE3_V>(evMte3V);
+                    WaitFlag<HardEvent::MTE3_V>(evMte3V);
+                    SetFlag<HardEvent::V_MTE2>(evVMte2);
+                    WaitFlag<HardEvent::V_MTE2>(evVMte2);
                 }
-                SetFlag<HardEvent::S_V>(evSV);
-                WaitFlag<HardEvent::S_V>(evSV);
             }
-
-            // Ensure all Cast(pOut) finish before MTE3, and MTE3 finishes before Scalar launches AIC mmPv!
-            SetFlag<HardEvent::V_MTE3>(evVMte3);
-            WaitFlag<HardEvent::V_MTE3>(evVMte3);
-            DataCopy(pWs, pOut, curH * t.blockSize);
+            // Ensure MTE3 write to pWs completes before Scalar launches AIC mmPv!
             SetFlag<HardEvent::MTE3_S>(evMte3S);
             WaitFlag<HardEvent::MTE3_S>(evMte3S);
+            SetFlag<HardEvent::V_MTE2>(evVMte2);
+            WaitFlag<HardEvent::V_MTE2>(evVMte2);
 
             // 4. AIC Cube: O_tile = P [curH, 128] @ V (=K_nope) [128, 512] -> oTileWs
             mmPv.SetTail(curH, t.headSize, t.blockSize);
@@ -285,36 +303,44 @@ __aicore__ inline void RunMlaMix(
             mmPv.SetTensorB(kNopeBlk, false);
             mmPv.IterateAll(oTileWs);
 
-            // 5. AIV Vector: 1-shot burst load of entire O_tile [curH, 512] + rescale & accumulate
-            DataCopy(oRow, oTileWs, curH * t.headSize);
-            SetFlag<HardEvent::MTE2_V>(evMte2V);
-            WaitFlag<HardEvent::MTE2_V>(evMte2V);
-            for (uint32_t r = 0; r < curH; ++r) {
-                LocalTensor<float> accR = oAcc[r * t.headSize];
-                Muls(accR, accR, alphaArr[r], t.headSize);
+            // 5. AIV Vector: load O_tile in 16-row (32 KB) bursts into sharedBuf and accumulate into oAcc
+            for (uint32_t r0 = 0; r0 < curH; r0 += kORowStep) {
+                uint32_t rCnt = (r0 + kORowStep <= curH) ? kORowStep : (curH - r0);
+                DataCopy(oRow, oTileWs[r0 * t.headSize], rCnt * t.headSize);
+                SetFlag<HardEvent::MTE2_V>(evMte2V);
+                WaitFlag<HardEvent::MTE2_V>(evMte2V);
+                for (uint32_t dr = 0; dr < rCnt; ++dr) {
+                    LocalTensor<float> accR = oAcc[(r0 + dr) * t.headSize];
+                    Muls(accR, accR, alphaArr[r0 + dr], t.headSize);
+                }
+                PipeBarrier<PIPE_V>();
+                Add(oAcc[r0 * t.headSize], oAcc[r0 * t.headSize], oRow, rCnt * t.headSize);
+                SetFlag<HardEvent::V_MTE2>(evVMte2);
+                WaitFlag<HardEvent::V_MTE2>(evVMte2);
             }
-            PipeBarrier<PIPE_V>();
-            Add(oAcc, oAcc, oRow, curH * t.headSize);
-            SetFlag<HardEvent::V_MTE2>(evVMte2);
-            WaitFlag<HardEvent::V_MTE2>(evVMte2);
         }
 
-        // 6. Final normalize by 1 / lAcc[r], 1-shot Cast FP32 -> T, and 1-shot burst store to outGm
+        // 6. Final normalize by 1 / lAcc[r], cast FP32 -> T, and burst store in 32-row (32 KB) halves
         SetFlag<HardEvent::V_S>(evVS);
         WaitFlag<HardEvent::V_S>(evVS);
-        for (uint32_t r = 0; r < curH; ++r) {
-            float lVal = lAccVec.GetValue(r);
-            float invL = (lVal > 0.0f) ? (1.0f / lVal) : 0.0f;
-            LocalTensor<float> accR = oAcc[r * t.headSize];
-            Muls(accR, accR, invL, t.headSize);
+        for (uint32_t r0 = 0; r0 < curH; r0 += kOutStoreStep) {
+            uint32_t rCnt = (r0 + kOutStoreStep <= curH) ? kOutStoreStep : (curH - r0);
+            for (uint32_t dr = 0; dr < rCnt; ++dr) {
+                float lVal = lAccVec.GetValue(r0 + dr);
+                float invL = (lVal > 0.0f) ? (1.0f / lVal) : 0.0f;
+                LocalTensor<float> accR = oAcc[(r0 + dr) * t.headSize];
+                Muls(accR, accR, invL, t.headSize);
+            }
+            PipeBarrier<PIPE_V>();
+            Cast(outRow, oAcc[r0 * t.headSize], RoundMode::CAST_RINT, rCnt * t.headSize);
+            SetFlag<HardEvent::V_MTE3>(evVMte3);
+            WaitFlag<HardEvent::V_MTE3>(evVMte3);
+            DataCopy(outGm[(qBase + r0) * t.headSize], outRow, rCnt * t.headSize);
+            SetFlag<HardEvent::MTE3_V>(evMte3V);
+            WaitFlag<HardEvent::MTE3_V>(evMte3V);
         }
-        PipeBarrier<PIPE_V>();
-        Cast(outRow, oAcc, RoundMode::CAST_RINT, curH * t.headSize);
-        SetFlag<HardEvent::V_MTE3>(evVMte3);
-        WaitFlag<HardEvent::V_MTE3>(evVMte3);
-        DataCopy(outGm[qBase * t.headSize], outRow, curH * t.headSize);
-        SetFlag<HardEvent::MTE3_V>(evMte3V);
-        WaitFlag<HardEvent::MTE3_V>(evMte3V);
+        SetFlag<HardEvent::MTE3_S>(evMte3S);
+        WaitFlag<HardEvent::MTE3_S>(evMte3S);
     }
 }
 

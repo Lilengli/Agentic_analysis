@@ -90,17 +90,18 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         cu += qLens[i];
     }
 
-    // Tile across heads in chunks of 16 so:
-    //  - 16 requests x 8 head chunks = 128 tasks across 48 workers -> max 48 heads/worker (-25% vs 64)
-    //  - Per-worker O_acc [16, 512] FP32 = 32 KB + full O_row [16, 512] = 32 KB -> 1-shot burst DataCopy!
-    //  - Per-worker L2 relay workspace = 52 KB (48 workers = 2.5 MB << 192 MB L2)
-    uint32_t headChunk = std::min<uint32_t>(16, numHeads);
+    // Tile across heads in chunks of 64 so:
+    //  - 4x higher Cube arithmetic intensity on K_nope/K_rope/V (4x less KV traffic vs headChunk=16!)
+    //  - 16 requests x 2 head chunks = 32 tasks across ALL 24 AICs (max 2 tasks/AIC = 32 KV blocks vs 96!)
+    //  - Per-worker O_acc [64, 512] FP32 = 128 KB UB-resident + 40 KB shared scratch = 172 KB < 192 KB
+    //  - Per-worker L2 relay workspace = 208 KB (48 workers = 10.0 MB << 192 MB L2)
+    uint32_t headChunk = std::min<uint32_t>(64, numHeads);
     uint32_t headChunks = (numHeads + headChunk - 1) / headChunk;
     uint64_t totalTasks = static_cast<uint64_t>(totalQ) * headChunks;
 
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
-    uint32_t usedCores = static_cast<uint32_t>(std::min<uint64_t>(aicNum, std::max<uint64_t>(1, (totalTasks + 1) / 2)));
+    uint32_t usedCores = static_cast<uint32_t>(std::min<uint64_t>(aicNum, std::max<uint64_t>(1, totalTasks)));
 
     ge::DataType dt = context->GetInputDesc(0)->GetDataType();
     uint32_t dtypeCode = (dt == ge::DT_BF16) ? 1 : 0;

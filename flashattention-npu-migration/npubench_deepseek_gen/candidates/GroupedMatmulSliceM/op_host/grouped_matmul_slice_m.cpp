@@ -59,7 +59,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     uint32_t estMTiles = std::max<uint32_t>(1U, groupCount * ((avgM + tileM - 1U) / tileM));
     uint32_t tileN = std::min<uint32_t>(128U, N);
-    const uint32_t candTileN[3] = {512U, 256U, 128U};
+    const uint32_t candTileN[4] = {1024U, 512U, 256U, 128U};
     for (uint32_t cN : candTileN) {
         if (cN <= N) {
             uint32_t nTilesEst = (N + cN - 1U) / cN;

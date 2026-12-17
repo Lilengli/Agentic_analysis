@@ -40,22 +40,26 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
 
     // Hardware-aware wave-balanced tiling for small-M LLM decode projections:
-    // Target ~aicNum tiles (1 clean wave across all 24 AICs, zero wave-tail penalty)
-    // and shrink tileN down to 16/32/64 for narrow N (e.g. N=64, 576, 1536) so we don't idle 20/24 cores.
+    // Align tileN to multiples of 64 (for N >= 1024) or 32 (for 256 <= N < 1024) so MatmulApiTiling
+    // keeps large baseN (64/128) and 512B HBM cache-line bursts, while targeting ~aicNum (24) tiles
+    // for exact 1-wave lockstep execution across all 24 AICs.
     uint32_t tileM = std::min<uint32_t>(128U, M);
     uint32_t mTiles = (M + tileM - 1U) / tileM;
     uint32_t tileN = std::min<uint32_t>(128U, N);
-    if (mTiles < aicNum && N >= 16U) {
-        uint32_t targetNTiles = (aicNum + mTiles - 1U) / mTiles;
-        uint32_t rawTileN = (N + targetNTiles - 1U) / targetNTiles;
-        uint32_t alignedTileN = ((rawTileN + 15U) / 16U) * 16U;
-        if (alignedTileN < 16U) {
-            alignedTileN = 16U;
+    if (mTiles < aicNum) {
+        if (N <= 128U) {
+            // Small N (e.g. router N=64): keep single full-width tile to avoid unaligned strided reads
+            tileN = N;
+        } else {
+            uint32_t targetNTiles = (aicNum + mTiles - 1U) / mTiles;
+            uint32_t rawTileN = (N + targetNTiles - 1U) / targetNTiles;
+            uint32_t alignN = (rawTileN >= 64U) ? 64U : 32U;
+            uint32_t alignedTileN = ((rawTileN + alignN - 1U) / alignN) * alignN;
+            if (alignedTileN > 512U) {
+                alignedTileN = 512U;
+            }
+            tileN = std::min<uint32_t>(alignedTileN, N);
         }
-        if (alignedTileN > 512U) {
-            alignedTileN = 512U;
-        }
-        tileN = std::min<uint32_t>(alignedTileN, N);
     }
     uint32_t nTiles = (N + tileN - 1U) / tileN;
     uint32_t totalTiles = mTiles * nTiles;
