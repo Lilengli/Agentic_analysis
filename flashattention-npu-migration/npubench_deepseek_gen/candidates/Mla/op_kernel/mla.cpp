@@ -122,17 +122,32 @@ __aicore__ inline void RunMlaMix(
     float lAccTail[32];
     float rowSumTail[32];
 
-    uint64_t totalTasks = static_cast<uint64_t>(t.totalQ) * t.headChunks;
+    uint64_t baseTasks = static_cast<uint64_t>(t.totalQ) * t.headChunks;
+    uint64_t totalTasks = baseTasks * t.numSplits;
     uint64_t kvBlockNopeStride = static_cast<uint64_t>(t.blockSize) * t.headSize;
     uint64_t kvBlockRopeStride = static_cast<uint64_t>(t.blockSize) * t.headSizeRope;
 
+    // Optional Split-KV L2-resident partial buffers (used only when t.numSplits > 1)
+    auto align512u64 = [](uint64_t x) { return ((x + 511ULL) / 512ULL) * 512ULL; };
+    uint64_t splitOStride = static_cast<uint64_t>(t.headChunk) * t.headSize;
+    uint64_t splitOBytes = align512u64(totalTasks * splitOStride * sizeof(float));
+    uint64_t splitMLBytes = align512u64(totalTasks * 64ULL * sizeof(float));
+    GM_ADDR splitBase = userWs + t.splitWsOffset;
+    GlobalTensor<float> splitOGm, splitMGm, splitLGm;
+    if (t.numSplits > 1U) {
+        splitOGm.SetGlobalBuffer((__gm__ float *)splitBase, splitOBytes / sizeof(float));
+        splitMGm.SetGlobalBuffer((__gm__ float *)(splitBase + splitOBytes), splitMLBytes / sizeof(float));
+        splitLGm.SetGlobalBuffer((__gm__ float *)(splitBase + splitOBytes + splitMLBytes), splitMLBytes / sizeof(float));
+    }
+
     // Distribute tasks across ALL 24 AICs first (sub0 of AIC 0..23, then sub1 of AIC 0..23)
-    // so AIC 16..23 never sit idle when totalTasks < 48!
     uint32_t balancedIdx = (workerIdx & 1U) * t.usedCores + (workerIdx >> 1U);
 
     for (uint64_t taskIdx = balancedIdx; taskIdx < totalTasks; taskIdx += totalWorkers) {
-        uint32_t qTok = static_cast<uint32_t>(taskIdx / t.headChunks);
-        uint32_t hcIdx = static_cast<uint32_t>(taskIdx % t.headChunks);
+        uint64_t baseIdx = (t.numSplits > 1U) ? (taskIdx / t.numSplits) : taskIdx;
+        uint32_t splitId = (t.numSplits > 1U) ? static_cast<uint32_t>(taskIdx % t.numSplits) : 0U;
+        uint32_t qTok = static_cast<uint32_t>(baseIdx / t.headChunks);
+        uint32_t hcIdx = static_cast<uint32_t>(baseIdx % t.headChunks);
         uint32_t hStart = hcIdx * t.headChunk;
         uint32_t curH = (hStart + t.headChunk <= t.numHeads) ? t.headChunk : (t.numHeads - hStart);
 
@@ -145,8 +160,9 @@ __aicore__ inline void RunMlaMix(
         }
         uint32_t kLen = t.kSeqLens[bIdx];
         uint32_t numKvBlocks = (kLen + t.blockSize - 1U) / t.blockSize;
+        uint32_t blkStart = (t.numSplits > 1U) ? ((numKvBlocks * splitId) / t.numSplits) : 0U;
+        uint32_t blkEnd = (t.numSplits > 1U) ? ((numKvBlocks * (splitId + 1U)) / t.numSplits) : numKvBlocks;
 
-        Duplicate(oAcc, 0.0f, curH * t.headSize);
         Duplicate(mOldVec, -1e30f, 64);
         Duplicate(lAccVec, 0.0f, 64);
         PipeBarrier<PIPE_V>();
@@ -155,7 +171,7 @@ __aicore__ inline void RunMlaMix(
         GlobalTensor<T> qNopeSlice = qNopeGm[qBase * t.headSize];
         GlobalTensor<T> qRopeSlice = qRopeGm[qBase * t.headSizeRope];
 
-        for (uint32_t blkIdx = 0; blkIdx < numKvBlocks; ++blkIdx) {
+        for (uint32_t blkIdx = blkStart; blkIdx < blkEnd; ++blkIdx) {
             uint32_t curS = (blkIdx * t.blockSize + t.blockSize <= kLen)
                                 ? t.blockSize
                                 : (kLen - blkIdx * t.blockSize);
@@ -303,44 +319,159 @@ __aicore__ inline void RunMlaMix(
             mmPv.SetTensorB(kNopeBlk, false);
             mmPv.IterateAll(oTileWs);
 
-            // 5. AIV Vector: load O_tile in 16-row (32 KB) bursts into sharedBuf and accumulate into oAcc
-            for (uint32_t r0 = 0; r0 < curH; r0 += kORowStep) {
-                uint32_t rCnt = (r0 + kORowStep <= curH) ? kORowStep : (curH - r0);
-                DataCopy(oRow, oTileWs[r0 * t.headSize], rCnt * t.headSize);
+            // 5. AIV Vector: on first block of split, 1-shot 128 KB burst copy directly into oAcc!
+            // On subsequent blocks, overlap Muls(oAcc, alpha) with MTE2 DataCopy(oRow, oTileWs)!
+            if (blkIdx == blkStart) {
+                DataCopy(oAcc, oTileWs, curH * t.headSize);
                 SetFlag<HardEvent::MTE2_V>(evMte2V);
                 WaitFlag<HardEvent::MTE2_V>(evMte2V);
-                for (uint32_t dr = 0; dr < rCnt; ++dr) {
-                    LocalTensor<float> accR = oAcc[(r0 + dr) * t.headSize];
-                    Muls(accR, accR, alphaArr[r0 + dr], t.headSize);
+            } else {
+                for (uint32_t r0 = 0; r0 < curH; r0 += kORowStep) {
+                    uint32_t rCnt = (r0 + kORowStep <= curH) ? kORowStep : (curH - r0);
+                    DataCopy(oRow, oTileWs[r0 * t.headSize], rCnt * t.headSize);
+                    SetFlag<HardEvent::MTE2_V>(evMte2V);
+                    for (uint32_t dr = 0; dr < rCnt; ++dr) {
+                        LocalTensor<float> accR = oAcc[(r0 + dr) * t.headSize];
+                        Muls(accR, accR, alphaArr[r0 + dr], t.headSize);
+                    }
+                    PipeBarrier<PIPE_V>();
+                    WaitFlag<HardEvent::MTE2_V>(evMte2V);
+                    Add(oAcc[r0 * t.headSize], oAcc[r0 * t.headSize], oRow, rCnt * t.headSize);
+                    SetFlag<HardEvent::V_MTE2>(evVMte2);
+                    WaitFlag<HardEvent::V_MTE2>(evVMte2);
                 }
-                PipeBarrier<PIPE_V>();
-                Add(oAcc[r0 * t.headSize], oAcc[r0 * t.headSize], oRow, rCnt * t.headSize);
-                SetFlag<HardEvent::V_MTE2>(evVMte2);
-                WaitFlag<HardEvent::V_MTE2>(evVMte2);
             }
         }
 
-        // 6. Final normalize by 1 / lAcc[r], cast FP32 -> T, and burst store in 32-row (32 KB) halves
-        SetFlag<HardEvent::V_S>(evVS);
-        WaitFlag<HardEvent::V_S>(evVS);
-        for (uint32_t r0 = 0; r0 < curH; r0 += kOutStoreStep) {
-            uint32_t rCnt = (r0 + kOutStoreStep <= curH) ? kOutStoreStep : (curH - r0);
-            for (uint32_t dr = 0; dr < rCnt; ++dr) {
-                float lVal = lAccVec.GetValue(r0 + dr);
-                float invL = (lVal > 0.0f) ? (1.0f / lVal) : 0.0f;
-                LocalTensor<float> accR = oAcc[(r0 + dr) * t.headSize];
-                Muls(accR, accR, invL, t.headSize);
+        if (t.numSplits == 1U) {
+            // 6a. Single-split: final normalize by 1 / lAcc[r], cast FP32 -> T, burst store to outGm
+            SetFlag<HardEvent::V_S>(evVS);
+            WaitFlag<HardEvent::V_S>(evVS);
+            for (uint32_t r0 = 0; r0 < curH; r0 += kOutStoreStep) {
+                uint32_t rCnt = (r0 + kOutStoreStep <= curH) ? kOutStoreStep : (curH - r0);
+                for (uint32_t dr = 0; dr < rCnt; ++dr) {
+                    float lVal = lAccVec.GetValue(r0 + dr);
+                    float invL = (lVal > 0.0f) ? (1.0f / lVal) : 0.0f;
+                    LocalTensor<float> accR = oAcc[(r0 + dr) * t.headSize];
+                    Muls(accR, accR, invL, t.headSize);
+                }
+                PipeBarrier<PIPE_V>();
+                Cast(outRow, oAcc[r0 * t.headSize], RoundMode::CAST_RINT, rCnt * t.headSize);
+                SetFlag<HardEvent::V_MTE3>(evVMte3);
+                WaitFlag<HardEvent::V_MTE3>(evVMte3);
+                DataCopy(outGm[(qBase + r0) * t.headSize], outRow, rCnt * t.headSize);
+                SetFlag<HardEvent::MTE3_V>(evMte3V);
+                WaitFlag<HardEvent::MTE3_V>(evMte3V);
             }
-            PipeBarrier<PIPE_V>();
-            Cast(outRow, oAcc[r0 * t.headSize], RoundMode::CAST_RINT, rCnt * t.headSize);
+            SetFlag<HardEvent::MTE3_S>(evMte3S);
+            WaitFlag<HardEvent::MTE3_S>(evMte3S);
+        } else {
+            // 6b. Multi-split: flush partial (oAcc, mOldVec, lAccVec) to L2 Split-KV workspace
             SetFlag<HardEvent::V_MTE3>(evVMte3);
             WaitFlag<HardEvent::V_MTE3>(evVMte3);
-            DataCopy(outGm[(qBase + r0) * t.headSize], outRow, rCnt * t.headSize);
+            DataCopy(splitOGm[taskIdx * splitOStride], oAcc, curH * t.headSize);
+            DataCopy(splitMGm[taskIdx * 64ULL], mOldVec, 64);
+            DataCopy(splitLGm[taskIdx * 64ULL], lAccVec, 64);
             SetFlag<HardEvent::MTE3_V>(evMte3V);
             WaitFlag<HardEvent::MTE3_V>(evMte3V);
+            SetFlag<HardEvent::MTE3_S>(evMte3S);
+            WaitFlag<HardEvent::MTE3_S>(evMte3S);
         }
-        SetFlag<HardEvent::MTE3_S>(evMte3S);
-        WaitFlag<HardEvent::MTE3_S>(evMte3S);
+    }
+
+    // Phase B: Parallel 32-row Split-KV merge across all 48 AIV workers (L2-resident, ~8 us)
+    if (t.numSplits > 1U) {
+        SyncAll<true>();
+        uint32_t halvesPerChunk = (t.headChunk + kSoftmaxStep - 1U) / kSoftmaxStep;
+        uint64_t totalMergeTasks = baseTasks * halvesPerChunk;
+        for (uint64_t mIdx = workerIdx; mIdx < totalMergeTasks; mIdx += totalWorkers) {
+            uint64_t baseIdx = mIdx / halvesPerChunk;
+            uint32_t halfId = static_cast<uint32_t>(mIdx % halvesPerChunk);
+            uint32_t qTok = static_cast<uint32_t>(baseIdx / t.headChunks);
+            uint32_t hcIdx = static_cast<uint32_t>(baseIdx % t.headChunks);
+            uint32_t hStart = hcIdx * t.headChunk;
+            uint32_t curH = (hStart + t.headChunk <= t.numHeads) ? t.headChunk : (t.numHeads - hStart);
+            uint32_t hOff = halfId * kSoftmaxStep;
+            if (hOff >= curH) {
+                continue;
+            }
+            uint32_t halfH = (hOff + kSoftmaxStep <= curH) ? kSoftmaxStep : (curH - hOff);
+            uint64_t qBase = static_cast<uint64_t>(qTok) * t.numHeads + hStart + hOff;
+
+            // Pass 1: find global max m_global[0..31] across splits
+            Duplicate(mOldVec, -1e30f, 32);
+            Duplicate(lAccVec, 0.0f, 32);
+            PipeBarrier<PIPE_V>();
+            for (uint32_t s = 0; s < t.numSplits; ++s) {
+                uint64_t splitTaskIdx = baseIdx * t.numSplits + s;
+                DataCopy(mNewVec, splitMGm[splitTaskIdx * 64ULL + hOff], 32);
+                SetFlag<HardEvent::MTE2_V>(evMte2V);
+                WaitFlag<HardEvent::MTE2_V>(evMte2V);
+                Max(mOldVec, mOldVec, mNewVec, 32);
+                SetFlag<HardEvent::V_MTE2>(evVMte2);
+                WaitFlag<HardEvent::V_MTE2>(evVMte2);
+            }
+
+            // Pass 2: accumulate w_s * O_s and w_s * l_s across splits
+            for (uint32_t s = 0; s < t.numSplits; ++s) {
+                uint64_t splitTaskIdx = baseIdx * t.numSplits + s;
+                DataCopy(mNewVec, splitMGm[splitTaskIdx * 64ULL + hOff], 32);
+                DataCopy(rowSumVec, splitLGm[splitTaskIdx * 64ULL + hOff], 32);
+                SetFlag<HardEvent::MTE2_V>(evMte2V);
+                WaitFlag<HardEvent::MTE2_V>(evMte2V);
+
+                Sub(expIn, mNewVec, mOldVec, 32);
+                PipeBarrier<PIPE_V>();
+                Exp(expOut, expIn, 32);
+                PipeBarrier<PIPE_V>();
+                Mul(rowSumVec, rowSumVec, expOut, 32);
+                PipeBarrier<PIPE_V>();
+                Add(lAccVec, lAccVec, rowSumVec, 32);
+
+                SetFlag<HardEvent::V_S>(evVS);
+                WaitFlag<HardEvent::V_S>(evVS);
+                for (uint32_t r = 0; r < halfH; ++r) {
+                    alphaArr[r] = expOut.GetValue(r);
+                }
+
+                for (uint32_t r0 = 0; r0 < halfH; r0 += kORowStep) {
+                    uint32_t rCnt = (r0 + kORowStep <= halfH) ? kORowStep : (halfH - r0);
+                    DataCopy(oRow, splitOGm[splitTaskIdx * splitOStride + (hOff + r0) * t.headSize],
+                             rCnt * t.headSize);
+                    SetFlag<HardEvent::MTE2_V>(evMte2V);
+                    WaitFlag<HardEvent::MTE2_V>(evMte2V);
+                    for (uint32_t dr = 0; dr < rCnt; ++dr) {
+                        Muls(oRow[dr * t.headSize], oRow[dr * t.headSize], alphaArr[r0 + dr], t.headSize);
+                    }
+                    PipeBarrier<PIPE_V>();
+                    if (s == 0U) {
+                        Adds(oAcc[r0 * t.headSize], oRow, 0.0f, rCnt * t.headSize);
+                    } else {
+                        Add(oAcc[r0 * t.headSize], oAcc[r0 * t.headSize], oRow, rCnt * t.headSize);
+                    }
+                    SetFlag<HardEvent::V_MTE2>(evVMte2);
+                    WaitFlag<HardEvent::V_MTE2>(evVMte2);
+                }
+            }
+
+            // Normalize by 1 / lAcc, cast FP32 -> T, and 1-shot burst store [halfH, 512] to outGm
+            SetFlag<HardEvent::V_S>(evVS);
+            WaitFlag<HardEvent::V_S>(evVS);
+            for (uint32_t r = 0; r < halfH; ++r) {
+                float lVal = lAccVec.GetValue(r);
+                float invL = (lVal > 0.0f) ? (1.0f / lVal) : 0.0f;
+                Muls(oAcc[r * t.headSize], oAcc[r * t.headSize], invL, t.headSize);
+            }
+            PipeBarrier<PIPE_V>();
+            Cast(outRow, oAcc, RoundMode::CAST_RINT, halfH * t.headSize);
+            SetFlag<HardEvent::V_MTE3>(evVMte3);
+            WaitFlag<HardEvent::V_MTE3>(evVMte3);
+            DataCopy(outGm[qBase * t.headSize], outRow, halfH * t.headSize);
+            SetFlag<HardEvent::MTE3_V>(evMte3V);
+            WaitFlag<HardEvent::MTE3_V>(evMte3V);
+            SetFlag<HardEvent::MTE3_S>(evMte3S);
+            WaitFlag<HardEvent::MTE3_S>(evMte3S);
+        }
     }
 }
 

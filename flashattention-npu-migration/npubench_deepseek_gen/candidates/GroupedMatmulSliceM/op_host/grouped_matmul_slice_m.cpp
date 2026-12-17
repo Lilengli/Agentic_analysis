@@ -41,12 +41,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
-    uint32_t totalWorkers = aicNum * 2U;
+    uint32_t totalWorkers = aicNum;
 
-    // Hardware-aware tiling for small-M MoE decode (e.g. avgM = 2 tokens/expert):
-    // Shrink tileM so MatmulApiTiling allocates L1/L0B to large baseK/baseN instead of wasted M rows,
-    // and widen tileN (up to 512) to slash AIV<->AIC IPC launches and redundant A reloads while
-    // still keeping >= totalWorkers tiles for full 24-AIC load balance.
+    // Hardware-aware tiling for pure-Cube AIC-only small-M MoE decode (avgM = 2 tokens/expert):
+    // Shrink tileM so MatmulApiTiling allocates L1/L0B to large baseK/baseN, and widen tileN
+    // (up to 1024) while keeping >= aicNum * 2 tiles for smooth wave balance across all 24 AICs.
     uint32_t avgM = (groupCount > 0) ? ((MTotal + groupCount - 1U) / groupCount) : MTotal;
     uint32_t tileM = 128U;
     if (avgM <= 16U) {
@@ -63,7 +62,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     for (uint32_t cN : candTileN) {
         if (cN <= N) {
             uint32_t nTilesEst = (N + cN - 1U) / cN;
-            if (estMTiles * nTilesEst >= totalWorkers) {
+            if (estMTiles * nTilesEst >= totalWorkers * 2U) {
                 tileN = cN;
                 break;
             }

@@ -39,26 +39,31 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
 
-    // Hardware-aware wave-balanced tiling for small-M LLM decode projections:
-    // Align tileN to multiples of 64 (for N >= 1024) or 32 (for 256 <= N < 1024) so MatmulApiTiling
-    // keeps large baseN (64/128) and 512B HBM cache-line bursts, while targeting ~aicNum (24) tiles
-    // for exact 1-wave lockstep execution across all 24 AICs.
+    // Hardware-aware wave-balanced tiling for pure-Cube AIC-only execution:
+    // Use power-of-2 / 128-friendly tileN for medium N (N=576->32, 1536->64, 4096->128)
+    // and 64-aligned 1-wave tileN for wide N (7168->320, 8192->384) to maximize baseN & L2 burst.
     uint32_t tileM = std::min<uint32_t>(128U, M);
     uint32_t mTiles = (M + tileM - 1U) / tileM;
     uint32_t tileN = std::min<uint32_t>(128U, N);
     if (mTiles < aicNum) {
         if (N <= 128U) {
-            // Small N (e.g. router N=64): keep single full-width tile to avoid unaligned strided reads
             tileN = N;
         } else {
             uint32_t targetNTiles = (aicNum + mTiles - 1U) / mTiles;
             uint32_t rawTileN = (N + targetNTiles - 1U) / targetNTiles;
-            uint32_t alignN = (rawTileN >= 64U) ? 64U : 32U;
-            uint32_t alignedTileN = ((rawTileN + alignN - 1U) / alignN) * alignN;
-            if (alignedTileN > 512U) {
-                alignedTileN = 512U;
+            if (rawTileN >= 256U) {
+                uint32_t alignedTileN = ((rawTileN + 63U) / 64U) * 64U;
+                if (alignedTileN > 512U) {
+                    alignedTileN = 512U;
+                }
+                tileN = std::min<uint32_t>(alignedTileN, N);
+            } else if (rawTileN >= 96U) {
+                tileN = std::min<uint32_t>(128U, N);
+            } else if (rawTileN >= 48U) {
+                tileN = std::min<uint32_t>(64U, N);
+            } else {
+                tileN = std::min<uint32_t>(32U, N);
             }
-            tileN = std::min<uint32_t>(alignedTileN, N);
         }
     }
     uint32_t nTiles = (N + tileN - 1U) / tileN;

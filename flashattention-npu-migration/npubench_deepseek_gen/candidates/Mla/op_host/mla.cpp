@@ -24,7 +24,9 @@ BEGIN_TILING_DATA_DEF(MlaTilingData)
     TILING_DATA_FIELD_DEF(uint32_t, headChunks);
     TILING_DATA_FIELD_DEF(uint32_t, dtypeCode);  // 0: fp16, 1: bf16
     TILING_DATA_FIELD_DEF(uint32_t, usedCores);  // number of AIC groups (2 AIV workers per AIC)
+    TILING_DATA_FIELD_DEF(uint32_t, numSplits);  // Split-KV factor (1 = no split, 2/3 = parallel KV split + L2 merge)
     TILING_DATA_FIELD_DEF(uint32_t, workerWsBytes);
+    TILING_DATA_FIELD_DEF(uint64_t, splitWsOffset);
     TILING_DATA_FIELD_DEF(float, scale);
     TILING_DATA_FIELD_DEF_ARR(uint32_t, 64, qSeqLens);
     TILING_DATA_FIELD_DEF_ARR(uint32_t, 64, kSeqLens);
@@ -83,24 +85,44 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     const int64_t *kData = reinterpret_cast<const int64_t *>(kList->GetData());
 
     uint32_t cu = 0;
+    uint32_t minKLen = UINT32_MAX;
     for (uint32_t i = 0; i < batch; ++i) {
         qLens[i] = static_cast<uint32_t>(qData[i]);
         kLens[i] = static_cast<uint32_t>(kData[i]);
         cuQLens[i] = cu;
         cu += qLens[i];
+        if (kLens[i] < minKLen) {
+            minKLen = kLens[i];
+        }
     }
 
     // Tile across heads in chunks of 64 so:
-    //  - 4x higher Cube arithmetic intensity on K_nope/K_rope/V (4x less KV traffic vs headChunk=16!)
-    //  - 16 requests x 2 head chunks = 32 tasks across ALL 24 AICs (max 2 tasks/AIC = 32 KV blocks vs 96!)
+    //  - 4x higher Cube arithmetic intensity on K_nope/K_rope/V
     //  - Per-worker O_acc [64, 512] FP32 = 128 KB UB-resident + 40 KB shared scratch = 172 KB < 192 KB
-    //  - Per-worker L2 relay workspace = 208 KB (48 workers = 10.0 MB << 192 MB L2)
+    //  - When baseTasks < 48 and KV has enough blocks (e.g. B=16, KV=2048 -> baseTasks=32, 16 KV blocks),
+    //    enable Split-KV=3 -> 96 tasks = exact 4.0 tasks/AIC (0 idle cores, -33% critical path KV blocks!)
     uint32_t headChunk = std::min<uint32_t>(64, numHeads);
     uint32_t headChunks = (numHeads + headChunk - 1) / headChunk;
-    uint64_t totalTasks = static_cast<uint64_t>(totalQ) * headChunks;
+    uint64_t baseTasks = static_cast<uint64_t>(totalQ) * headChunks;
 
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
+
+    uint32_t minKvBlocks = (minKLen != UINT32_MAX && blockSize > 0) ? (minKLen / blockSize) : 0U;
+    uint32_t numSplits = 1U;
+    if (minKvBlocks >= 8U && baseTasks > 0 && baseTasks < static_cast<uint64_t>(aicNum) * 2U) {
+        // Prefer split factor that makes baseTasks * numSplits an exact multiple of aicNum
+        if (minKvBlocks >= 12U && ((baseTasks * 3ULL) % aicNum == 0ULL)) {
+            numSplits = 3U;
+        } else if (minKvBlocks >= 8U && ((baseTasks * 2ULL) % aicNum == 0ULL)) {
+            numSplits = 2U;
+        } else if (minKvBlocks >= 12U && (baseTasks % aicNum != 0ULL)) {
+            numSplits = 3U;
+        } else if (minKvBlocks >= 8U && (baseTasks % aicNum != 0ULL)) {
+            numSplits = 2U;
+        }
+    }
+    uint64_t totalTasks = baseTasks * numSplits;
     uint32_t usedCores = static_cast<uint32_t>(std::min<uint64_t>(aicNum, std::max<uint64_t>(1, totalTasks)));
 
     ge::DataType dt = context->GetInputDesc(0)->GetDataType();
@@ -147,11 +169,19 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
 
-    auto align512 = [](uint32_t x) { return ((x + 511U) / 512U) * 512U; };
-    uint32_t sBytes = align512(headChunk * blockSize * sizeof(float));
-    uint32_t pBytes = align512(headChunk * blockSize * 2U);
-    uint32_t oBytes = align512(headChunk * headSize * sizeof(float));
+    auto align512 = [](uint64_t x) { return ((x + 511ULL) / 512ULL) * 512ULL; };
+    uint32_t sBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * blockSize * sizeof(float)));
+    uint32_t pBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * blockSize * 2U));
+    uint32_t oBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * headSize * sizeof(float)));
     uint32_t workerWsBytes = sBytes * 2U + pBytes + oBytes;
+
+    uint64_t splitWsOffset = align512(static_cast<uint64_t>(usedCores) * 2ULL * workerWsBytes);
+    uint64_t splitWsBytes = 0ULL;
+    if (numSplits > 1U) {
+        uint64_t splitOBytes = align512(totalTasks * headChunk * headSize * sizeof(float));
+        uint64_t splitMLBytes = align512(totalTasks * 64ULL * sizeof(float));
+        splitWsBytes = splitOBytes + splitMLBytes * 2ULL;
+    }
 
     tiling.set_batch(batch);
     tiling.set_totalQ(totalQ);
@@ -166,7 +196,9 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     tiling.set_headChunks(headChunks);
     tiling.set_dtypeCode(dtypeCode);
     tiling.set_usedCores(usedCores);
+    tiling.set_numSplits(numSplits);
     tiling.set_workerWsBytes(workerWsBytes);
+    tiling.set_splitWsOffset(splitWsOffset);
     tiling.set_scale(scale);
     tiling.set_qSeqLens(qLens);
     tiling.set_kSeqLens(kLens);
@@ -179,7 +211,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     size_t *ws = context->GetWorkspaceSizes(1);
     if (ws != nullptr) {
         size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
-        size_t userWorkspaceSize = static_cast<size_t>(usedCores) * 2U * workerWsBytes;
+        size_t userWorkspaceSize = static_cast<size_t>(splitWsOffset + splitWsBytes);
         ws[0] = sysWorkspaceSize + userWorkspaceSize + 16 * 1024 * 1024;
     }
     return ge::GRAPH_SUCCESS;
