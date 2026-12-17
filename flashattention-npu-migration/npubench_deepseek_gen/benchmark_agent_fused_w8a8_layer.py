@@ -51,10 +51,9 @@ def run_benchmark_worker(args):
     device = torch.device(f'npu:{args.device}')
     dtype = torch.float16
 
-    mod_norm = load_so_module(args.so_norm)
-    mod_swiglu = load_so_module(args.so_swiglu)
-    agent_add_rmsnorm_quant = mod_norm.fused_add_rms_norm_dynamic_quant
-    agent_swiglu_quant = mod_swiglu.fused_swi_glu_dynamic_quant
+    mod_fused = load_so_module(args.so_swiglu)
+    agent_add_rmsnorm_quant = mod_fused.fused_add_rms_norm_dynamic_quant
+    agent_swiglu_quant = mod_fused.fused_swi_glu_dynamic_quant
 
     def time_fn(fn, warmup=args.warmup, repeat=args.repeat):
         for _ in range(warmup):
