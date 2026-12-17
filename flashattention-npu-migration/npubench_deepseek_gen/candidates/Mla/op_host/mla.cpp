@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace optiling {
 
@@ -139,6 +140,43 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     ge::DataType dt = context->GetInputDesc(0)->GetDataType();
     uint32_t dtypeCode = (dt == ge::DT_BF16) ? 1 : 0;
+
+    // Safe serialized raw-POD-bytes host tiling cache (never copies TCubeTiling/TilingDef structs!):
+    // Eliminates 3x MatmulApiTiling::GetTiling() CPU calls (~25 us) on repeated shapes.
+    struct MlaRawCacheEntry {
+        uint32_t batch = 0, totalQ = 0, numHeads = 0, headSize = 0, headSizeRope = 0;
+        uint32_t numBlocks = 0, blockSize = 0, maxBlocksPerSeq = 0, dtypeCode = 0;
+        uint32_t usedCores = 0;
+        uint32_t qLens[kMaxBatch]{};
+        uint32_t kLens[kMaxBatch]{};
+        size_t dataSize = 0;
+        size_t wsSize = 0;
+        uint8_t rawBytes[4096];
+        bool valid = false;
+    };
+    static thread_local MlaRawCacheEntry cache[8];
+    static thread_local uint32_t nextSlot = 0U;
+
+    for (uint32_t i = 0; i < 8U; ++i) {
+        if (cache[i].valid && cache[i].batch == batch && cache[i].totalQ == totalQ &&
+            cache[i].numHeads == numHeads && cache[i].headSize == headSize &&
+            cache[i].headSizeRope == headSizeRope && cache[i].numBlocks == numBlocks &&
+            cache[i].blockSize == blockSize && cache[i].maxBlocksPerSeq == maxBlocksPerSeq &&
+            cache[i].dtypeCode == dtypeCode &&
+            cache[i].dataSize <= context->GetRawTilingData()->GetCapacity() &&
+            std::memcmp(cache[i].qLens, qLens, batch * sizeof(uint32_t)) == 0 &&
+            std::memcmp(cache[i].kLens, kLens, batch * sizeof(uint32_t)) == 0) {
+            std::memcpy(context->GetRawTilingData()->GetData(), cache[i].rawBytes, cache[i].dataSize);
+            context->GetRawTilingData()->SetDataSize(cache[i].dataSize);
+            context->SetBlockDim(cache[i].usedCores);
+            size_t *ws = context->GetWorkspaceSizes(1);
+            if (ws != nullptr) {
+                ws[0] = cache[i].wsSize;
+            }
+            return ge::GRAPH_SUCCESS;
+        }
+    }
+
     auto mmDt = (dtypeCode == 1) ? matmul_tiling::DataType::DT_BF16 : matmul_tiling::DataType::DT_FLOAT16;
     float scale = 1.0f / std::sqrt(static_cast<float>(headSize + headSizeRope));
 
@@ -221,13 +259,36 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     context->SetBlockDim(usedCores);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+    size_t dataSize = tiling.GetDataSize();
+    context->GetRawTilingData()->SetDataSize(dataSize);
 
+    size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+    size_t userWorkspaceSize = static_cast<size_t>(splitWsOffset + splitWsBytes);
+    size_t totalWsSize = sysWorkspaceSize + userWorkspaceSize + 16 * 1024 * 1024;
     size_t *ws = context->GetWorkspaceSizes(1);
     if (ws != nullptr) {
-        size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
-        size_t userWorkspaceSize = static_cast<size_t>(splitWsOffset + splitWsBytes);
-        ws[0] = sysWorkspaceSize + userWorkspaceSize + 16 * 1024 * 1024;
+        ws[0] = totalWsSize;
+    }
+
+    if (dataSize <= sizeof(cache[0].rawBytes)) {
+        auto &e = cache[nextSlot];
+        e.batch = batch;
+        e.totalQ = totalQ;
+        e.numHeads = numHeads;
+        e.headSize = headSize;
+        e.headSizeRope = headSizeRope;
+        e.numBlocks = numBlocks;
+        e.blockSize = blockSize;
+        e.maxBlocksPerSeq = maxBlocksPerSeq;
+        e.dtypeCode = dtypeCode;
+        e.usedCores = usedCores;
+        std::memcpy(e.qLens, qLens, batch * sizeof(uint32_t));
+        std::memcpy(e.kLens, kLens, batch * sizeof(uint32_t));
+        e.dataSize = dataSize;
+        e.wsSize = totalWsSize;
+        std::memcpy(e.rawBytes, context->GetRawTilingData()->GetData(), dataSize);
+        e.valid = true;
+        nextSlot = (nextSlot + 1U) & 7U;
     }
     return ge::GRAPH_SUCCESS;
 }

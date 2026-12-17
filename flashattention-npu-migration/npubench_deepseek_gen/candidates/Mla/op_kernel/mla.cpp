@@ -459,11 +459,23 @@ __aicore__ inline void RunMlaMix(
         }
     }
 
-    // Phase B: Parallel 32-row Split-KV merge across all 48 AIV workers (64 KB 1-shot bursts!)
+    // Phase B: Parallel 16-row double-buffered Split-KV merge across all 48 AIV workers!
+    // 16x8 = 128 merge tasks across 48 AIVs -> max 48 rows/AIV (-25% vs 64 rows/AIV), and
+    // double-buffered 32 KB oTile[2] overlaps L2 MTE2 loads 100% with Vector Muls+Add!
     if (t.numSplits > 1U) {
         SyncAll<true>();
         if (workerIdx < totalWorkers) {
-            uint32_t chunksPerHeadChunk = (t.headChunk + kRowStep - 1U) / kRowStep;
+            constexpr uint32_t kMergeStep = 16U;
+            // bufA[0..32KB) = oMergeAcc (16x512 float), bufA[32KB..48KB) = outMerge (16x512 T)
+            // bufB[0..32KB) = oTilePing (16x512 float), bufB[32KB..64KB) = oTilePong (16x512 float)
+            LocalTensor<float> oMergeAcc = bufAF[0];
+            LocalTensor<T> outMerge = bufA.Get<T>()[16384];
+            LocalTensor<float> oTilePing = bufBF[0];
+            LocalTensor<float> oTilePong = bufBF[8192];
+            event_t evMte2VPing = evMte2V;
+            event_t evMte2VPong = evMte2V2;
+
+            uint32_t chunksPerHeadChunk = (t.headChunk + kMergeStep - 1U) / kMergeStep;
             uint64_t totalMergeTasks = baseTasks * chunksPerHeadChunk;
             for (uint64_t mIdx = workerIdx; mIdx < totalMergeTasks; mIdx += totalWorkers) {
                 uint64_t baseIdx = mIdx / chunksPerHeadChunk;
@@ -472,73 +484,100 @@ __aicore__ inline void RunMlaMix(
                 uint32_t hcIdx = static_cast<uint32_t>(baseIdx % t.headChunks);
                 uint32_t hStart = hcIdx * t.headChunk;
                 uint32_t curH = (hStart + t.headChunk <= t.numHeads) ? t.headChunk : (t.numHeads - hStart);
-                uint32_t hOff = chunkId * kRowStep;
+                uint32_t hOff = chunkId * kMergeStep;
                 if (hOff >= curH) {
                     continue;
                 }
-                uint32_t chunkH = (hOff + kRowStep <= curH) ? kRowStep : (curH - hOff);
+                uint32_t chunkH = (hOff + kMergeStep <= curH) ? kMergeStep : (curH - hOff);
                 uint32_t chunkElems = chunkH * t.headSize;
                 uint64_t qBase = static_cast<uint64_t>(qTok) * t.numHeads + hStart + hOff;
 
-                Duplicate(mOldVec, -1e30f, 32);
-                Duplicate(lAccVec, 0.0f, 32);
-                PipeBarrier<PIPE_V>();
+                // Pass 1: batch-load m_s[0..15] and l_s[0..15] for ALL splits (numSplits <= 4 -> 64 floats!)
                 for (uint32_t s = 0; s < t.numSplits; ++s) {
                     uint64_t splitTaskIdx = baseIdx * t.numSplits + s;
-                    DataCopy(mNewVec, splitMGm[splitTaskIdx * 128ULL + hOff], 32);
-                    SetFlag<HardEvent::MTE2_V>(evMte2V);
-                    WaitFlag<HardEvent::MTE2_V>(evMte2V);
-                    Max(mOldVec, mOldVec, mNewVec, 32);
-                    SetFlag<HardEvent::V_MTE2>(evVMte2);
-                    WaitFlag<HardEvent::V_MTE2>(evVMte2);
+                    DataCopy(mNewVec[s * 16U], splitMGm[splitTaskIdx * 128ULL + hOff], 16);
+                    DataCopy(rowSumVec[s * 16U], splitLGm[splitTaskIdx * 128ULL + hOff], 16);
+                }
+                SetFlag<HardEvent::MTE2_V>(evMte2VPing);
+                WaitFlag<HardEvent::MTE2_V>(evMte2VPing);
+
+                // Compute global max mOldVec[0..15] across all splits in UB
+                Adds(mOldVec, mNewVec, 0.0f, 16);
+                PipeBarrier<PIPE_V>();
+                for (uint32_t s = 1U; s < t.numSplits; ++s) {
+                    Max(mOldVec, mOldVec, mNewVec[s * 16U], 16);
+                    PipeBarrier<PIPE_V>();
                 }
 
+                // Compute weights w_s = exp(m_s - mGlobal) and total lAccVec[0..15] in UB
+                Duplicate(lAccVec, 0.0f, 16);
+                PipeBarrier<PIPE_V>();
                 for (uint32_t s = 0; s < t.numSplits; ++s) {
-                    uint64_t splitTaskIdx = baseIdx * t.numSplits + s;
-                    DataCopy(mNewVec, splitMGm[splitTaskIdx * 128ULL + hOff], 32);
-                    DataCopy(rowSumVec, splitLGm[splitTaskIdx * 128ULL + hOff], 32);
-                    DataCopy(oTileRow, splitOGm[splitTaskIdx * splitOStride + hOff * t.headSize], chunkElems);
-                    SetFlag<HardEvent::MTE2_V>(evMte2V);
-                    WaitFlag<HardEvent::MTE2_V>(evMte2V);
+                    Sub(expIn[s * 16U], mNewVec[s * 16U], mOldVec, 16);
+                }
+                PipeBarrier<PIPE_V>();
+                Exp(expOut, expIn, t.numSplits * 16U);
+                PipeBarrier<PIPE_V>();
+                for (uint32_t s = 0; s < t.numSplits; ++s) {
+                    Mul(rowSumVec[s * 16U], rowSumVec[s * 16U], expOut[s * 16U], 16);
+                    PipeBarrier<PIPE_V>();
+                    Add(lAccVec, lAccVec, rowSumVec[s * 16U], 16);
+                    PipeBarrier<PIPE_V>();
+                }
+                SetFlag<HardEvent::V_S>(evVS);
+                WaitFlag<HardEvent::V_S>(evVS);
 
-                    Sub(expIn, mNewVec, mOldVec, 32);
-                    PipeBarrier<PIPE_V>();
-                    Exp(expOut, expIn, 32);
-                    PipeBarrier<PIPE_V>();
-                    Mul(rowSumVec, rowSumVec, expOut, 32);
-                    PipeBarrier<PIPE_V>();
-                    Add(lAccVec, lAccVec, rowSumVec, 32);
+                // Pre-issue split 0 load into Ping buffer
+                DataCopy(oTilePing, splitOGm[(baseIdx * t.numSplits) * splitOStride + hOff * t.headSize], chunkElems);
+                SetFlag<HardEvent::MTE2_V>(evMte2VPing);
 
-                    SetFlag<HardEvent::V_S>(evVS);
-                    WaitFlag<HardEvent::V_S>(evVS);
+                // Pass 2: double-buffered overlapped L2 load + Vector rescale & accumulate
+                for (uint32_t s = 0; s < t.numSplits; ++s) {
+                    bool isPing = ((s & 1U) == 0U);
+                    LocalTensor<float> curBuf = isPing ? oTilePing : oTilePong;
+                    event_t curEv = isPing ? evMte2VPing : evMte2VPong;
+
+                    // Prefetch next split into opposite buffer while processing curBuf!
+                    if (s + 1U < t.numSplits) {
+                        LocalTensor<float> nxtBuf = isPing ? oTilePong : oTilePing;
+                        event_t nxtEv = isPing ? evMte2VPong : evMte2VPing;
+                        uint64_t nxtTaskIdx = baseIdx * t.numSplits + s + 1U;
+                        DataCopy(nxtBuf, splitOGm[nxtTaskIdx * splitOStride + hOff * t.headSize], chunkElems);
+                        SetFlag<HardEvent::MTE2_V>(nxtEv);
+                    }
+
+                    WaitFlag<HardEvent::MTE2_V>(curEv);
                     for (uint32_t r = 0; r < chunkH; ++r) {
-                        float w = expOut.GetValue(r);
-                        Muls(oTileRow[r * t.headSize], oTileRow[r * t.headSize], w, t.headSize);
+                        float w = expOut.GetValue(s * 16U + r);
+                        Muls(curBuf[r * t.headSize], curBuf[r * t.headSize], w, t.headSize);
                     }
                     PipeBarrier<PIPE_V>();
                     if (s == 0U) {
-                        Adds(oAccRow, oTileRow, 0.0f, chunkElems);
+                        Adds(oMergeAcc, curBuf, 0.0f, chunkElems);
                     } else {
-                        Add(oAccRow, oAccRow, oTileRow, chunkElems);
+                        Add(oMergeAcc, oMergeAcc, curBuf, chunkElems);
                     }
-                    SetFlag<HardEvent::V_MTE2>(evVMte2);
-                    WaitFlag<HardEvent::V_MTE2>(evVMte2);
+                    if (s + 2U < t.numSplits) {
+                        SetFlag<HardEvent::V_MTE2>(evVMte2);
+                        WaitFlag<HardEvent::V_MTE2>(evVMte2);
+                    }
                 }
 
-                SetFlag<HardEvent::V_S>(evVS);
-                WaitFlag<HardEvent::V_S>(evVS);
+                // Normalize by 1 / lAcc, cast FP32 -> T, and 1-shot 16 KB burst store to outGm
                 for (uint32_t r = 0; r < chunkH; ++r) {
                     float lVal = lAccVec.GetValue(r);
                     float invL = (lVal > 0.0f) ? (1.0f / lVal) : 0.0f;
-                    Muls(oAccRow[r * t.headSize], oAccRow[r * t.headSize], invL, t.headSize);
+                    Muls(oMergeAcc[r * t.headSize], oMergeAcc[r * t.headSize], invL, t.headSize);
                 }
                 PipeBarrier<PIPE_V>();
-                Cast(outRow, oAccRow, RoundMode::CAST_RINT, chunkElems);
+                Cast(outMerge, oMergeAcc, RoundMode::CAST_RINT, chunkElems);
                 SetFlag<HardEvent::V_MTE3>(evVMte3);
                 WaitFlag<HardEvent::V_MTE3>(evVMte3);
-                DataCopy(outGm[qBase * t.headSize], outRow, chunkElems);
+                DataCopy(outGm[qBase * t.headSize], outMerge, chunkElems);
                 SetFlag<HardEvent::MTE3_V>(evMte3V);
                 WaitFlag<HardEvent::MTE3_V>(evMte3V);
+                SetFlag<HardEvent::V_MTE2>(evVMte2);
+                WaitFlag<HardEvent::V_MTE2>(evVMte2);
                 SetFlag<HardEvent::MTE3_S>(evMte3S);
                 WaitFlag<HardEvent::MTE3_S>(evMte3S);
             }

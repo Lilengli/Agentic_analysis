@@ -74,8 +74,10 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         nTiles = aicNum;
         usedCores = aicNum;
 
-        // Round tilingShapeN up to a multiple of 128 (when >= 128) so MatmulApiTiling picks baseN=128!
-        if (maxCoreN >= 128U) {
+        // Round tilingShapeN up to a multiple of 128 ONLY when maxCoreN >= 256 (e.g. 320->384 gives baseN=128
+        // on proj_o = 0.98x!). For maxCoreN < 256 (e.g. 192 on proj_shared_w13), rounding 192->256 causes
+        // MatmulApiTiling to pick baseN=256 > curN=192 (putting ALL 24 cores into slow tail path!).
+        if (maxCoreN >= 256U) {
             uint32_t align128 = ((maxCoreN + 127U) / 128U) * 128U;
             tilingShapeN = std::min<uint32_t>(align128, N);
         } else {
