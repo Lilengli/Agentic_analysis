@@ -125,9 +125,14 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     }
     uint64_t totalTasks = baseTasks * numSplits;
     uint32_t usedCores = static_cast<uint32_t>(std::min<uint64_t>(aicNum, std::max<uint64_t>(1, totalTasks)));
-    // Pair physically adjacent 128-token KV blocks into 256-token Cube tiles whenever >= 2 KV blocks exist
-    // (cuts Cube IterateAll launches, FixPipe oTileWs writes, and oAccGm L2 R+W in HALF!).
-    uint32_t maxTileS = (blockSize == 128U && minKvBlocks >= 2U) ? 256U : blockSize;
+    // Pair up to 4 physically adjacent 128-token KV blocks into 512-token Cube tiles whenever >= 4 KV blocks exist!
+    // On B=16, KV=2048, Split-KV=3 -> each split (5/5/6 blocks) finishes in ONLY 2 Cube iterations (1 Step-5 update)!
+    uint32_t maxTileS = blockSize;
+    if (blockSize == 128U && minKvBlocks >= 4U) {
+        maxTileS = 512U;
+    } else if (blockSize == 128U && minKvBlocks >= 2U) {
+        maxTileS = 256U;
+    }
 
     ge::DataType dt = context->GetInputDesc(0)->GetDataType();
     uint32_t dtypeCode = (dt == ge::DT_BF16) ? 1 : 0;
