@@ -61,23 +61,25 @@ __aicore__ inline void RunMlaMix(
         oAccLocalWs.SetGlobalBuffer((__gm__ float *)(myWs + sBytes + pBytes + oBytes), oBytes / sizeof(float));
     }
 
-    // UB buffers (total ~132.5 KB < 192 KB, supports headChunk up to 128 & maxTileS up to 768!):
-    //   bufA (64 KB):
-    //     - Softmax: sBuf (smStep * sStride * 4 <= 64 KB: 16x768=48KB, 32x512=64KB, 32x256=32KB, 64x128=32KB)
+    // UB buffers (total ~164.5 KB < 192 KB, supports headChunk=128 & maxTileS=768 at smStep=32!):
+    //   bufA (96 KB):
+    //     - Softmax: sBuf (32x768x4 = 96KB, 32x512x4 = 64KB, 32x256x4 = 32KB, 64x128x4 = 32KB)
     //     - O_acc accumulate / normalize / merge: oAccRow (32 x 512 x 4 = 64 KB)
     //   bufB (64 KB):
-    //     - Softmax: pOut [bytes 0..32767] (<= 32 KB) + sFold / sTailWork [bytes 32768..65535] (<= 32 KB)
+    //     - Softmax: pOut [bytes 0..49151] (32x768x2 = 48KB) + sFold [bytes 49152..65535] (16KB)
+    //                (for tail curS < 128, sStride==128 so pOut <= 16KB and sTailWork [bytes 32768..65535] = 32KB)
     //     - O_tile / Split-KV load: oTileRow (32 x 512 x 4 = 64 KB)
     //     - Final store: outRow (32 x 512 x 2 = 32 KB)
     //   vec/work: 4.5 KB (128 floats each)
     constexpr uint32_t kRowStep = 32U;
-    constexpr uint32_t kBufBytes = 65536U;  // 64 KB
-    uint32_t smStep = (sStride > 512U) ? 16U : ((sStride >= 256U) ? 32U : 64U);
+    constexpr uint32_t kBufABytes = 98304U;  // 96 KB
+    constexpr uint32_t kBufBBytes = 65536U;  // 64 KB
+    uint32_t smStep = (sStride >= 256U) ? 32U : 64U;
 
     TBuf<TPosition::VECCALC> bufA, bufB, workBuf;
     TBuf<TPosition::VECCALC> mOldBuf, mNewBuf, mRowBuf, lAccBuf, rowSumBuf, expInBuf, expOutBuf;
-    pipe.InitBuffer(bufA, kBufBytes);
-    pipe.InitBuffer(bufB, kBufBytes);
+    pipe.InitBuffer(bufA, kBufABytes);
+    pipe.InitBuffer(bufB, kBufBBytes);
     pipe.InitBuffer(workBuf, 1024);
     pipe.InitBuffer(mOldBuf, 512);
     pipe.InitBuffer(mNewBuf, 512);
@@ -91,11 +93,10 @@ __aicore__ inline void RunMlaMix(
     LocalTensor<float> bufBF = bufB.Get<float>();
     LocalTensor<T> bufBT = bufB.Get<T>();
 
-    // Softmax views (bufA = sBuf, bufB[0..32KB) = pOut, bufB[32KB..64KB) = sFold / sTailWork)
-    LocalTensor<float> sBuf = bufAF[0];          // up to 64 KB (32 x 512 float)
-    LocalTensor<T> pOut = bufBT[0];              // bytes [0..32767]     = up to 32 KB (32 x 512 half/bf16)
-    LocalTensor<float> sFold = bufBF[8192];      // bytes [32768..49151] = up to 16 KB (smStep x 64 float)
-    LocalTensor<float> sTailWork = bufBF[8192];  // bytes [32768..65535] = 32 KB (for curS < 128 ReduceMax/Sum)
+    // Softmax views (bufA = sBuf 96KB, bufB[0..48KB) = pOut, bufB[48KB..64KB) = sFold 16KB)
+    LocalTensor<float> sBuf = bufAF[0];          // up to 96 KB (32 x 768 float)
+    LocalTensor<T> pOut = bufBT[0];              // bytes [0..49151]     = up to 48 KB (32 x 768 half/bf16)
+    LocalTensor<float> sFold = bufBF[12288];     // bytes [49152..65535] = 16 KB (disjoint from pOut for ALL sStride!)
 
     // O_acc / O_tile / outRow views (32-row 64 KB bursts)
     LocalTensor<float> oAccRow = bufAF[0];       // 64 KB (32 x 512 float)
@@ -322,7 +323,7 @@ __aicore__ inline void RunMlaMix(
 
                         for (uint32_t r = 0; r < chunkH; ++r) {
                             LocalTensor<float> sRow = sBuf[r * sStride];
-                            ReduceMax(work, sRow, sTailWork[r * t.blockSize], tileS, false);
+                            ReduceMax(work, sRow, sFold, tileS, false);
                             SetFlag<HardEvent::V_S>(evVS);
                             WaitFlag<HardEvent::V_S>(evVS);
                             float rowMax = work.GetValue(0);
@@ -335,7 +336,7 @@ __aicore__ inline void RunMlaMix(
                             PipeBarrier<PIPE_V>();
                             Exp(sRow, sRow, tileS);
                             PipeBarrier<PIPE_V>();
-                            ReduceSum(work, sRow, sTailWork[r * t.blockSize], tileS);
+                            ReduceSum(work, sRow, sFold, tileS);
                             SetFlag<HardEvent::V_S>(evVS);
                             WaitFlag<HardEvent::V_S>(evVS);
                             rowSumTail[r] = work.GetValue(0);

@@ -38,29 +38,29 @@ extern "C" __global__ __aicore__ void grouped_matmul_slice_m(
         // then an exact-multiple-of-24 middle slice at tileN=512, and ONLY the final few experts at tileN=256.
         // Preserves 100% power-of-2 baseN=256 CFG_MDL + HBM channel interleaving while slashing tail imbalance
         // from +3.12% -> +0.78% (w13) and +1.79% -> +0.45% (w2)!
-        uint32_t gEnd1024 = tilingData.groupCount;
+        uint32_t gEndMain = tilingData.groupCount;
         uint32_t gEnd512 = tilingData.groupCount;
-        if (tileN == 1024U && (tilingData.N % 1024U) == 0U && tilingData.groupCount >= 8U) {
-            uint32_t n1024 = tilingData.N / 1024U;
-            if (((static_cast<uint64_t>(tilingData.groupCount) * n1024) % totalWorkers) != 0ULL) {
-                uint32_t best1024 = 0U;
+        if ((tileN == 1024U || tileN == 2048U) && (tilingData.N % tileN) == 0U && tilingData.groupCount >= 8U) {
+            uint32_t nMain = tilingData.N / tileN;
+            if (((static_cast<uint64_t>(tilingData.groupCount) * nMain) % totalWorkers) != 0ULL) {
+                uint32_t bestMain = 0U;
                 for (uint32_t g = tilingData.groupCount; g > 0U; --g) {
-                    if (((static_cast<uint64_t>(g) * n1024) % totalWorkers) == 0ULL) {
-                        best1024 = g;
+                    if (((static_cast<uint64_t>(g) * nMain) % totalWorkers) == 0ULL) {
+                        bestMain = g;
                         break;
                     }
                 }
-                gEnd1024 = best1024;
-                uint32_t remAfter1024 = tilingData.groupCount - gEnd1024;
+                gEndMain = bestMain;
+                uint32_t remAfterMain = tilingData.groupCount - gEndMain;
                 uint32_t n512 = tilingData.N / 512U;
                 uint32_t best512 = 0U;
-                for (uint32_t g = remAfter1024; g > 0U; --g) {
+                for (uint32_t g = remAfterMain; g > 0U; --g) {
                     if (((static_cast<uint64_t>(g) * n512) % totalWorkers) == 0ULL) {
                         best512 = g;
                         break;
                     }
                 }
-                gEnd512 = gEnd1024 + best512;
+                gEnd512 = gEndMain + best512;
             }
         }
 
@@ -78,7 +78,7 @@ extern "C" __global__ __aicore__ void grouped_matmul_slice_m(
             uint32_t curTileN = tileN;
             if (g >= gEnd512) {
                 curTileN = 256U;
-            } else if (g >= gEnd1024) {
+            } else if (g >= gEndMain) {
                 curTileN = 512U;
             }
             uint32_t nTiles = (tilingData.N + curTileN - 1U) / curTileN;

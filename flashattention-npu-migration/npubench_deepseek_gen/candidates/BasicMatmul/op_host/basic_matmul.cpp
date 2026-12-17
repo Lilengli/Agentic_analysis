@@ -103,17 +103,37 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         usedCores = std::min<uint32_t>(aicNum, std::max<uint32_t>(1U, totalTiles));
     }
 
-    matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
-    cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-    cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-    cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-    cubeTiling.SetOrgShape(M, N, K);
-    cubeTiling.SetShape(tileM, tilingShapeN, K);
-    cubeTiling.SetBias(false);
-    cubeTiling.SetBufferSpace(-1, -1, -1);
+    struct TilingCacheEntry {
+        uint32_t M = 0, K = 0, N = 0;
+        TCubeTiling cubeTiling{};
+        bool valid = false;
+    };
+    static thread_local TilingCacheEntry cache[16];
+    static thread_local uint32_t nextSlot = 0U;
 
-    if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) {
-        return ge::GRAPH_FAILED;
+    bool hit = false;
+    for (uint32_t i = 0; i < 16U; ++i) {
+        if (cache[i].valid && cache[i].M == M && cache[i].K == K && cache[i].N == N) {
+            tiling.cubeTilingData = cache[i].cubeTiling;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
+        cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+        cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+        cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+        cubeTiling.SetOrgShape(M, N, K);
+        cubeTiling.SetShape(tileM, tilingShapeN, K);
+        cubeTiling.SetBias(false);
+        cubeTiling.SetBufferSpace(-1, -1, -1);
+
+        if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) {
+            return ge::GRAPH_FAILED;
+        }
+        cache[nextSlot] = {M, K, N, tiling.cubeTilingData, true};
+        nextSlot = (nextSlot + 1U) & 15U;
     }
 
     tiling.set_M(M);

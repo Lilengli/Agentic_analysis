@@ -142,43 +142,68 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     auto mmDt = (dtypeCode == 1) ? matmul_tiling::DataType::DT_BF16 : matmul_tiling::DataType::DT_FLOAT16;
     float scale = 1.0f / std::sqrt(static_cast<float>(headSize + headSizeRope));
 
-    // MM1: Q_nope [headChunk, headSize] x K_nope^T [headSize, maxTileS] -> FP32 [headChunk, maxTileS]
-    matmul_tiling::MatmulApiTiling qkNopeTiling(ascendcPlatform);
-    qkNopeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
-    qkNopeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, true);
-    qkNopeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
-    qkNopeTiling.SetOrgShape(headChunk, maxTileS, headSize);
-    qkNopeTiling.SetShape(headChunk, maxTileS, headSize);
-    qkNopeTiling.SetBias(false);
-    qkNopeTiling.SetBufferSpace(-1, -1, -1);
-    if (qkNopeTiling.GetTiling(tiling.qkNopeTiling) == -1) {
-        return ge::GRAPH_FAILED;
-    }
+    struct MlaCubeCacheEntry {
+        uint32_t headChunk = 0, maxTileS = 0, headSize = 0, headSizeRope = 0, dtypeCode = 0;
+        TCubeTiling qkNope{}, qkRope{}, pv{};
+        bool valid = false;
+    };
+    static thread_local MlaCubeCacheEntry cache[16];
+    static thread_local uint32_t nextSlot = 0U;
 
-    // MM2: Q_rope [headChunk, headSizeRope] x K_rope^T [headSizeRope, maxTileS] -> FP32 [headChunk, maxTileS]
-    matmul_tiling::MatmulApiTiling qkRopeTiling(ascendcPlatform);
-    qkRopeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
-    qkRopeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, true);
-    qkRopeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
-    qkRopeTiling.SetOrgShape(headChunk, maxTileS, headSizeRope);
-    qkRopeTiling.SetShape(headChunk, maxTileS, headSizeRope);
-    qkRopeTiling.SetBias(false);
-    qkRopeTiling.SetBufferSpace(-1, -1, -1);
-    if (qkRopeTiling.GetTiling(tiling.qkRopeTiling) == -1) {
-        return ge::GRAPH_FAILED;
+    bool hit = false;
+    for (uint32_t i = 0; i < 16U; ++i) {
+        if (cache[i].valid && cache[i].headChunk == headChunk && cache[i].maxTileS == maxTileS &&
+            cache[i].headSize == headSize && cache[i].headSizeRope == headSizeRope &&
+            cache[i].dtypeCode == dtypeCode) {
+            tiling.qkNopeTiling = cache[i].qkNope;
+            tiling.qkRopeTiling = cache[i].qkRope;
+            tiling.pvTiling = cache[i].pv;
+            hit = true;
+            break;
+        }
     }
+    if (!hit) {
+        // MM1: Q_nope [headChunk, headSize] x K_nope^T [headSize, maxTileS] -> FP32 [headChunk, maxTileS]
+        matmul_tiling::MatmulApiTiling qkNopeTiling(ascendcPlatform);
+        qkNopeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
+        qkNopeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, true);
+        qkNopeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
+        qkNopeTiling.SetOrgShape(headChunk, maxTileS, headSize);
+        qkNopeTiling.SetShape(headChunk, maxTileS, headSize);
+        qkNopeTiling.SetBias(false);
+        qkNopeTiling.SetBufferSpace(-1, -1, -1);
+        if (qkNopeTiling.GetTiling(tiling.qkNopeTiling) == -1) {
+            return ge::GRAPH_FAILED;
+        }
 
-    // MM3: P [headChunk, maxTileS] x V (=K_nope) [maxTileS, headSize] -> FP32 [headChunk, headSize]
-    matmul_tiling::MatmulApiTiling pvTiling(ascendcPlatform);
-    pvTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
-    pvTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
-    pvTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
-    pvTiling.SetOrgShape(headChunk, headSize, maxTileS);
-    pvTiling.SetShape(headChunk, headSize, maxTileS);
-    pvTiling.SetBias(false);
-    pvTiling.SetBufferSpace(-1, -1, -1);
-    if (pvTiling.GetTiling(tiling.pvTiling) == -1) {
-        return ge::GRAPH_FAILED;
+        // MM2: Q_rope [headChunk, headSizeRope] x K_rope^T [headSizeRope, maxTileS] -> FP32 [headChunk, maxTileS]
+        matmul_tiling::MatmulApiTiling qkRopeTiling(ascendcPlatform);
+        qkRopeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
+        qkRopeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, true);
+        qkRopeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
+        qkRopeTiling.SetOrgShape(headChunk, maxTileS, headSizeRope);
+        qkRopeTiling.SetShape(headChunk, maxTileS, headSizeRope);
+        qkRopeTiling.SetBias(false);
+        qkRopeTiling.SetBufferSpace(-1, -1, -1);
+        if (qkRopeTiling.GetTiling(tiling.qkRopeTiling) == -1) {
+            return ge::GRAPH_FAILED;
+        }
+
+        // MM3: P [headChunk, maxTileS] x V (=K_nope) [maxTileS, headSize] -> FP32 [headChunk, headSize]
+        matmul_tiling::MatmulApiTiling pvTiling(ascendcPlatform);
+        pvTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
+        pvTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
+        pvTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
+        pvTiling.SetOrgShape(headChunk, headSize, maxTileS);
+        pvTiling.SetShape(headChunk, headSize, maxTileS);
+        pvTiling.SetBias(false);
+        pvTiling.SetBufferSpace(-1, -1, -1);
+        if (pvTiling.GetTiling(tiling.pvTiling) == -1) {
+            return ge::GRAPH_FAILED;
+        }
+        cache[nextSlot] = {headChunk, maxTileS, headSize, headSizeRope, dtypeCode,
+                           tiling.qkNopeTiling, tiling.qkRopeTiling, tiling.pvTiling, true};
+        nextSlot = (nextSlot + 1U) & 15U;
     }
 
     auto align512 = [](uint64_t x) { return ((x + 511ULL) / 512ULL) * 512ULL; };

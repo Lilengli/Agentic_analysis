@@ -58,9 +58,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     uint32_t estMTiles = std::max<uint32_t>(1U, groupCount * ((avgM + tileM - 1U) / tileM));
     uint32_t tileN = std::min<uint32_t>(128U, N);
-    if (estMTiles == groupCount && groupCount >= 8U && N >= 1024U && (N % 256U) == 0U) {
-        // Contiguous 256-aligned 24-AIC column partition in kernel merges up to 1024 cols/call,
-        // giving full power-of-2 CFG_MDL (baseN=256) bursts with <0.8% wave imbalance!
+    if (estMTiles == groupCount && groupCount >= 8U && N >= 2048U && (N % 2048U) == 0U &&
+        (estMTiles * (N / 2048U) >= totalWorkers * 4U)) {
+        // Power-of-2 tileN=2048 (e.g. w13 N=4096): halves IterateAll FixPipe drains & doubles L1 A reuse!
+        tileN = 2048U;
+    } else if (estMTiles == groupCount && groupCount >= 8U && N >= 1024U && (N % 256U) == 0U) {
         tileN = 1024U;
     } else {
         const uint32_t candTileN[4] = {1024U, 512U, 256U, 128U};
@@ -76,17 +78,38 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     }
     uint32_t usedCores = aicNum;
 
-    matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
-    cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-    cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-    cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-    cubeTiling.SetOrgShape(MTotal, N, K);
-    cubeTiling.SetShape(tileM, tileN, K);
-    cubeTiling.SetBias(false);
-    cubeTiling.SetBufferSpace(-1, -1, -1);
+    struct GmmCacheEntry {
+        uint32_t MTotal = 0, K = 0, N = 0, tileM = 0, tileN = 0;
+        TCubeTiling cubeTiling{};
+        bool valid = false;
+    };
+    static thread_local GmmCacheEntry cache[16];
+    static thread_local uint32_t nextSlot = 0U;
 
-    if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) {
-        return ge::GRAPH_FAILED;
+    bool hit = false;
+    for (uint32_t i = 0; i < 16U; ++i) {
+        if (cache[i].valid && cache[i].MTotal == MTotal && cache[i].K == K &&
+            cache[i].N == N && cache[i].tileM == tileM && cache[i].tileN == tileN) {
+            tiling.cubeTilingData = cache[i].cubeTiling;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
+        cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+        cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+        cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+        cubeTiling.SetOrgShape(MTotal, N, K);
+        cubeTiling.SetShape(tileM, tileN, K);
+        cubeTiling.SetBias(false);
+        cubeTiling.SetBufferSpace(-1, -1, -1);
+
+        if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) {
+            return ge::GRAPH_FAILED;
+        }
+        cache[nextSlot] = {MTotal, K, N, tileM, tileN, tiling.cubeTilingData, true};
+        nextSlot = (nextSlot + 1U) & 15U;
     }
 
     tiling.set_MTotal(MTotal);
