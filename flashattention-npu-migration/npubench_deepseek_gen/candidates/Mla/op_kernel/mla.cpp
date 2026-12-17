@@ -133,14 +133,16 @@ __aicore__ inline void RunMlaMix(
             GlobalTensor<T> kNopeBlk = kvNopeGm[static_cast<uint64_t>(physBlk) * kvBlockNopeStride];
             GlobalTensor<T> kRopeBlk = kvRopeGm[static_cast<uint64_t>(physBlk) * kvBlockRopeStride];
 
-            // 1. AIC Cube: S_nope = Q_nope [curH, 512] @ K_nope^T [512, curS] -> sNopeWs (stride=blockSize)
-            mmQkNope.SetTail(curH, curS, t.headSize);
+            // 1. AIC Cube: S_nope = Q_nope [curH, 512] @ K_nope^T [512, 128] -> sNopeWs (stride=blockSize)
+            // Always run full blockSize=128 width (kv cache blocks are always allocated to blockSize)
+            // so Cube output stride matches blockSize with zero tail-stride mismatch.
+            mmQkNope.SetTail(curH, t.blockSize, t.headSize);
             mmQkNope.SetTensorA(qNopeSlice);
             mmQkNope.SetTensorB(kNopeBlk, true);
             mmQkNope.IterateAll(sNopeWs);
 
-            // 2. AIC Cube: S_rope = Q_rope [curH, 64] @ K_rope^T [64, curS] -> sRopeWs (stride=blockSize)
-            mmQkRope.SetTail(curH, curS, t.headSizeRope);
+            // 2. AIC Cube: S_rope = Q_rope [curH, 64] @ K_rope^T [64, 128] -> sRopeWs (stride=blockSize)
+            mmQkRope.SetTail(curH, t.blockSize, t.headSizeRope);
             mmQkRope.SetTensorA(qRopeSlice);
             mmQkRope.SetTensorB(kRopeBlk, true);
             mmQkRope.IterateAll(sRopeWs);
@@ -154,6 +156,11 @@ __aicore__ inline void RunMlaMix(
             PipeBarrier<PIPE_V>();
             Muls(sNope, sNope, t.scale, curH * t.blockSize);
             PipeBarrier<PIPE_V>();
+
+            if (curS < t.blockSize) {
+                Duplicate(pOut, static_cast<T>(0), curH * t.blockSize);
+                PipeBarrier<PIPE_V>();
+            }
 
             for (uint32_t r = 0; r < curH; ++r) {
                 LocalTensor<float> sRow = sNope[r * t.blockSize];
@@ -186,8 +193,9 @@ __aicore__ inline void RunMlaMix(
             DataCopy(pWs, pOut, curH * t.blockSize);
             PipeBarrier<PIPE_ALL>();
 
-            // 4. AIC Cube: O_tile = P [curH, curS] @ V (=K_nope) [curS, 512] -> oTileWs
-            mmPv.SetTail(curH, t.headSize, curS);
+            // 4. AIC Cube: O_tile = P [curH, 128] @ V (=K_nope) [128, 512] -> oTileWs
+            // Tail cols [curS, 128) in pWs are zeroed so full K=128 is mathematically exact.
+            mmPv.SetTail(curH, t.headSize, t.blockSize);
             mmPv.SetTensorA(pWs);
             mmPv.SetTensorB(kNopeBlk, false);
             mmPv.IterateAll(oTileWs);
