@@ -14,7 +14,8 @@ extern "C" __global__ __aicore__ void grouped_matmul_slice_m(
     using AType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
     using BType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
     using CType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
-    matmul::Matmul<AType, BType, CType> mm;
+    using BiasType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
+    matmul::Matmul<AType, BType, CType, BiasType, CFG_MDL> mm;
     REGIST_MATMUL_OBJ(&pipe, GetSysWorkSpacePtr(), mm, &tilingData.cubeTilingData);
 
     uint32_t coreIdx = GetBlockIdx();
@@ -46,8 +47,10 @@ extern "C" __global__ __aicore__ void grouped_matmul_slice_m(
             for (uint64_t mIdx = 0; mIdx < mTiles; ++mIdx) {
                 uint64_t mOff = mIdx * tileM;
                 uint32_t curM = (mOff + tileM <= mGroup) ? tileM : static_cast<uint32_t>(mGroup - mOff);
-                for (uint32_t nIdx = 0; nIdx < nTiles; ++nIdx) {
+                for (uint32_t rawN = 0; rawN < nTiles; ++rawN) {
                     if ((globalTileIdx % totalWorkers) == coreIdx) {
+                        // Rotate nIdx by expert g so tail-N tiles distribute evenly across all 24 AICs
+                        uint32_t nIdx = (rawN + g) % nTiles;
                         uint32_t nOff = nIdx * tileN;
                         uint32_t curN = (nOff + tileN <= tilingData.N) ? tileN : (tilingData.N - nOff);
 

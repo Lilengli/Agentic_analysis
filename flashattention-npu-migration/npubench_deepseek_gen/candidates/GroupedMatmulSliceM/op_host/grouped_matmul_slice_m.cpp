@@ -58,13 +58,53 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     uint32_t estMTiles = std::max<uint32_t>(1U, groupCount * ((avgM + tileM - 1U) / tileM));
     uint32_t tileN = std::min<uint32_t>(128U, N);
-    const uint32_t candTileN[4] = {1024U, 512U, 256U, 128U};
-    for (uint32_t cN : candTileN) {
-        if (cN <= N) {
-            uint32_t nTilesEst = (N + cN - 1U) / cN;
-            if (estMTiles * nTilesEst >= totalWorkers * 2U) {
-                tileN = cN;
-                break;
+    if (estMTiles == groupCount && groupCount >= 8U && N >= 1024U) {
+        // Minimize worst-case AIC column load across 128-aligned tileN in [512, 1536]
+        // (with per-group rotated nIdx in kernel so tail columns spread evenly across all 24 AICs).
+        uint64_t bestWorstCols = UINT64_MAX;
+        uint32_t bestTileN = std::min<uint32_t>(1024U, N);
+        for (uint32_t nTilesCand = 2U; nTilesCand <= 12U; ++nTilesCand) {
+            uint32_t rawTN = (N + nTilesCand - 1U) / nTilesCand;
+            uint32_t cN = ((rawTN + 127U) / 128U) * 128U;
+            if (cN < 512U || cN > 1536U || cN > N) {
+                continue;
+            }
+            uint32_t actualNTiles = (N + cN - 1U) / cN;
+            if (estMTiles * actualNTiles < totalWorkers * 2U) {
+                continue;
+            }
+            uint32_t tailCols = N - (actualNTiles - 1U) * cN;
+            uint64_t coreCols[64] = {0};
+            uint64_t gTile = 0;
+            for (uint32_t g = 0; g < groupCount; ++g) {
+                for (uint32_t r = 0; r < actualNTiles; ++r) {
+                    uint32_t nIdx = (r + g) % actualNTiles;
+                    uint32_t cols = (nIdx + 1U == actualNTiles) ? tailCols : cN;
+                    coreCols[gTile % totalWorkers] += cols;
+                    ++gTile;
+                }
+            }
+            uint64_t worstCols = 0;
+            for (uint32_t c = 0; c < totalWorkers && c < 64U; ++c) {
+                if (coreCols[c] > worstCols) {
+                    worstCols = coreCols[c];
+                }
+            }
+            if (worstCols < bestWorstCols || (worstCols == bestWorstCols && cN > bestTileN)) {
+                bestWorstCols = worstCols;
+                bestTileN = cN;
+            }
+        }
+        tileN = bestTileN;
+    } else {
+        const uint32_t candTileN[4] = {1024U, 512U, 256U, 128U};
+        for (uint32_t cN : candTileN) {
+            if (cN <= N) {
+                uint32_t nTilesEst = (N + cN - 1U) / cN;
+                if (estMTiles * nTilesEst >= totalWorkers * 2U) {
+                    tileN = cN;
+                    break;
+                }
             }
         }
     }

@@ -96,12 +96,13 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         }
     }
 
-    // Tile across heads in chunks of 64 so:
-    //  - 4x higher Cube arithmetic intensity on K_nope/K_rope/V
-    //  - Per-worker O_acc [64, 512] FP32 = 128 KB UB-resident + 40 KB shared scratch = 172 KB < 192 KB
-    //  - When baseTasks < 48 and KV has enough blocks (e.g. B=16, KV=2048 -> baseTasks=32, 16 KV blocks),
-    //    enable Split-KV=3 -> 96 tasks = exact 4.0 tasks/AIC (0 idle cores, -33% critical path KV blocks!)
-    uint32_t headChunk = std::min<uint32_t>(64, numHeads);
+    // Tile across heads in chunks of 128 so:
+    //  - Maximum Cube arithmetic intensity: K_nope, K_rope, V are read ONCE for all 128 heads!
+    //  - On B=16, numHeads=128, KV=2048 -> baseTasks=16, Split-KV=3 -> 48 tasks = exact 1 task/AIV, 2/AIC
+    //    (only 10.7 KV blocks/AIC vs 21.3 in Round-7 = 2x fewer Cube launches & 2x less KV reads!)
+    //  - oAcc lives in L2 (directly aliased to splitOGm when numSplits > 1 -> zero copy on flush!)
+    //  - Total UB = 132.5 KB < 192 KB with 64 KB 32-row burst transfers.
+    uint32_t headChunk = std::min<uint32_t>(128, numHeads);
     uint32_t headChunks = (numHeads + headChunk - 1) / headChunk;
     uint64_t baseTasks = static_cast<uint64_t>(totalQ) * headChunks;
 
@@ -111,7 +112,6 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t minKvBlocks = (minKLen != UINT32_MAX && blockSize > 0) ? (minKLen / blockSize) : 0U;
     uint32_t numSplits = 1U;
     if (minKvBlocks >= 8U && baseTasks > 0 && baseTasks < static_cast<uint64_t>(aicNum) * 2U) {
-        // Prefer split factor that makes baseTasks * numSplits an exact multiple of aicNum
         if (minKvBlocks >= 12U && ((baseTasks * 3ULL) % aicNum == 0ULL)) {
             numSplits = 3U;
         } else if (minKvBlocks >= 8U && ((baseTasks * 2ULL) % aicNum == 0ULL)) {
@@ -173,13 +173,15 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t sBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * blockSize * sizeof(float)));
     uint32_t pBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * blockSize * 2U));
     uint32_t oBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * headSize * sizeof(float)));
-    uint32_t workerWsBytes = sBytes * 2U + pBytes + oBytes;
+    // When numSplits == 1, worker workspace holds sNope + sRope + p + oTile + oAcc.
+    // When numSplits > 1, oAcc is aliased directly to splitOGm[taskIdx] (zero copy & less L2 footprint!).
+    uint32_t workerWsBytes = sBytes * 2U + pBytes + oBytes * ((numSplits == 1U) ? 2U : 1U);
 
     uint64_t splitWsOffset = align512(static_cast<uint64_t>(usedCores) * 2ULL * workerWsBytes);
     uint64_t splitWsBytes = 0ULL;
     if (numSplits > 1U) {
         uint64_t splitOBytes = align512(totalTasks * headChunk * headSize * sizeof(float));
-        uint64_t splitMLBytes = align512(totalTasks * 64ULL * sizeof(float));
+        uint64_t splitMLBytes = align512(totalTasks * 128ULL * sizeof(float));
         splitWsBytes = splitOBytes + splitMLBytes * 2ULL;
     }
 

@@ -16,6 +16,10 @@ BEGIN_TILING_DATA_DEF(BasicMatmulTilingData)
     TILING_DATA_FIELD_DEF(uint32_t, mTiles);
     TILING_DATA_FIELD_DEF(uint32_t, nTiles);
     TILING_DATA_FIELD_DEF(uint32_t, usedCores);
+    TILING_DATA_FIELD_DEF(uint32_t, exactNMode);   // 1 = exact 24-AIC 1-wave non-uniform N partition
+    TILING_DATA_FIELD_DEF(uint32_t, bigCoreN);     // cols for cores 0 .. bigCoreCount - 1
+    TILING_DATA_FIELD_DEF(uint32_t, smallCoreN);   // cols for cores bigCoreCount .. usedCores - 1
+    TILING_DATA_FIELD_DEF(uint32_t, bigCoreCount);
     TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, cubeTilingData);
 END_TILING_DATA_DEF;
 
@@ -39,43 +43,72 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
 
-    // Hardware-aware wave-balanced tiling for pure-Cube AIC-only execution:
-    // Use power-of-2 / 128-friendly tileN for medium N (N=576->32, 1536->64, 4096->128)
-    // and 64-aligned 1-wave tileN for wide N (7168->320, 8192->384) to maximize baseN & L2 burst.
     uint32_t tileM = std::min<uint32_t>(128U, M);
     uint32_t mTiles = (M + tileM - 1U) / tileM;
     uint32_t tileN = std::min<uint32_t>(128U, N);
-    if (mTiles < aicNum) {
-        if (N <= 128U) {
-            tileN = N;
+    uint32_t tilingShapeN = tileN;
+    uint32_t nTiles = 1U;
+    uint32_t usedCores = aicNum;
+    uint32_t exactNMode = 0U;
+    uint32_t bigCoreN = 0U;
+    uint32_t smallCoreN = 0U;
+    uint32_t bigCoreCount = 0U;
+
+    if (mTiles == 1U && N >= aicNum * 64U && (N % 64U) == 0U) {
+        // Exact 1-wave 24-AIC non-uniform N partition (zero idle cores, zero wave tail!):
+        //   N=1536 -> 24x64
+        //   N=4096 -> 16x192 + 8x128  (tilingShapeN=256 -> baseN=128!)
+        //   N=7168 -> 16x320 + 8x256  (tilingShapeN=384 -> baseN=128!)
+        //   N=8192 -> 16x384 + 8x256  (tilingShapeN=384 -> baseN=128!)
+        uint32_t nBlocks64 = N / 64U;
+        uint32_t lo = nBlocks64 / aicNum;
+        uint32_t rem = nBlocks64 % aicNum;
+        bigCoreCount = rem;
+        smallCoreN = lo * 64U;
+        bigCoreN = (rem > 0U) ? ((lo + 1U) * 64U) : smallCoreN;
+        uint32_t maxCoreN = bigCoreN;
+
+        exactNMode = 1U;
+        tileN = maxCoreN;
+        nTiles = aicNum;
+        usedCores = aicNum;
+
+        // Round tilingShapeN up to a multiple of 128 (when >= 128) so MatmulApiTiling picks baseN=128!
+        if (maxCoreN >= 128U) {
+            uint32_t align128 = ((maxCoreN + 127U) / 128U) * 128U;
+            tilingShapeN = std::min<uint32_t>(align128, N);
         } else {
-            uint32_t targetNTiles = (aicNum + mTiles - 1U) / mTiles;
-            uint32_t rawTileN = (N + targetNTiles - 1U) / targetNTiles;
-            if (rawTileN >= 256U) {
-                uint32_t alignedTileN = ((rawTileN + 63U) / 64U) * 64U;
-                if (alignedTileN > 512U) {
-                    alignedTileN = 512U;
-                }
-                tileN = std::min<uint32_t>(alignedTileN, N);
-            } else if (rawTileN >= 96U) {
-                tileN = std::min<uint32_t>(128U, N);
-            } else if (rawTileN >= 48U) {
-                tileN = std::min<uint32_t>(64U, N);
+            tilingShapeN = maxCoreN;
+        }
+    } else {
+        if (mTiles < aicNum) {
+            if (N <= 128U) {
+                tileN = N;
             } else {
-                tileN = std::min<uint32_t>(32U, N);
+                uint32_t targetNTiles = (aicNum + mTiles - 1U) / mTiles;
+                uint32_t rawTileN = (N + targetNTiles - 1U) / targetNTiles;
+                if (rawTileN >= 128U) {
+                    uint32_t align128 = ((rawTileN + 127U) / 128U) * 128U;
+                    tileN = std::min<uint32_t>(std::min<uint32_t>(align128, 512U), N);
+                } else if (rawTileN >= 64U) {
+                    tileN = std::min<uint32_t>(64U, N);
+                } else {
+                    tileN = std::min<uint32_t>(32U, N);
+                }
             }
         }
+        tilingShapeN = tileN;
+        nTiles = (N + tileN - 1U) / tileN;
+        uint32_t totalTiles = mTiles * nTiles;
+        usedCores = std::min<uint32_t>(aicNum, std::max<uint32_t>(1U, totalTiles));
     }
-    uint32_t nTiles = (N + tileN - 1U) / tileN;
-    uint32_t totalTiles = mTiles * nTiles;
-    uint32_t usedCores = std::min<uint32_t>(aicNum, std::max<uint32_t>(1U, totalTiles));
 
     matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
     cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
     cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
     cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
     cubeTiling.SetOrgShape(M, N, K);
-    cubeTiling.SetShape(tileM, tileN, K);
+    cubeTiling.SetShape(tileM, tilingShapeN, K);
     cubeTiling.SetBias(false);
     cubeTiling.SetBufferSpace(-1, -1, -1);
 
@@ -91,6 +124,10 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     tiling.set_mTiles(mTiles);
     tiling.set_nTiles(nTiles);
     tiling.set_usedCores(usedCores);
+    tiling.set_exactNMode(exactNMode);
+    tiling.set_bigCoreN(bigCoreN);
+    tiling.set_smallCoreN(smallCoreN);
+    tiling.set_bigCoreCount(bigCoreCount);
 
     context->SetBlockDim(usedCores);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());

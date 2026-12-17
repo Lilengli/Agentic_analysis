@@ -14,7 +14,8 @@ extern "C" __global__ __aicore__ void basic_matmul(
     using AType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
     using BType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
     using CType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
-    matmul::Matmul<AType, BType, CType> mm;
+    using BiasType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, half>;
+    matmul::Matmul<AType, BType, CType, BiasType, CFG_MDL> mm;
     REGIST_MATMUL_OBJ(&pipe, GetSysWorkSpacePtr(), mm, &tilingData.cubeTilingData);
 
     uint32_t coreIdx = GetBlockIdx();
@@ -25,19 +26,38 @@ extern "C" __global__ __aicore__ void basic_matmul(
         bGm.SetGlobalBuffer((__gm__ half *)b, static_cast<uint64_t>(tilingData.K) * tilingData.N);
         cGm.SetGlobalBuffer((__gm__ half *)c, static_cast<uint64_t>(tilingData.M) * tilingData.N);
 
-        uint32_t totalTiles = tilingData.mTiles * tilingData.nTiles;
-        for (uint32_t tileIdx = coreIdx; tileIdx < totalTiles; tileIdx += totalWorkers) {
-            uint32_t mIdx = tileIdx / tilingData.nTiles;
-            uint32_t nIdx = tileIdx % tilingData.nTiles;
-            uint32_t mStart = mIdx * tilingData.tileM;
-            uint32_t nStart = nIdx * tilingData.tileN;
-            uint32_t curM = (mStart + tilingData.tileM <= tilingData.M) ? tilingData.tileM : (tilingData.M - mStart);
-            uint32_t curN = (nStart + tilingData.tileN <= tilingData.N) ? tilingData.tileN : (tilingData.N - nStart);
+        if (tilingData.exactNMode == 1U) {
+            uint32_t nStart = 0U;
+            uint32_t curN = 0U;
+            if (coreIdx < tilingData.bigCoreCount) {
+                nStart = coreIdx * tilingData.bigCoreN;
+                curN = tilingData.bigCoreN;
+            } else {
+                nStart = tilingData.bigCoreCount * tilingData.bigCoreN +
+                         (coreIdx - tilingData.bigCoreCount) * tilingData.smallCoreN;
+                curN = tilingData.smallCoreN;
+            }
+            if (curN > 0U) {
+                mm.SetTail(tilingData.M, curN, tilingData.K);
+                mm.SetTensorA(aGm);
+                mm.SetTensorB(bGm[nStart]);
+                mm.IterateAll(cGm[nStart]);
+            }
+        } else {
+            uint32_t totalTiles = tilingData.mTiles * tilingData.nTiles;
+            for (uint32_t tileIdx = coreIdx; tileIdx < totalTiles; tileIdx += totalWorkers) {
+                uint32_t mIdx = tileIdx / tilingData.nTiles;
+                uint32_t nIdx = tileIdx % tilingData.nTiles;
+                uint32_t mStart = mIdx * tilingData.tileM;
+                uint32_t nStart = nIdx * tilingData.tileN;
+                uint32_t curM = (mStart + tilingData.tileM <= tilingData.M) ? tilingData.tileM : (tilingData.M - mStart);
+                uint32_t curN = (nStart + tilingData.tileN <= tilingData.N) ? tilingData.tileN : (tilingData.N - nStart);
 
-            mm.SetTail(curM, curN, tilingData.K);
-            mm.SetTensorA(aGm[static_cast<uint64_t>(mStart) * tilingData.K]);
-            mm.SetTensorB(bGm[nStart]);
-            mm.IterateAll(cGm[static_cast<uint64_t>(mStart) * tilingData.N + nStart]);
+                mm.SetTail(curM, curN, tilingData.K);
+                mm.SetTensorA(aGm[static_cast<uint64_t>(mStart) * tilingData.K]);
+                mm.SetTensorB(bGm[nStart]);
+                mm.IterateAll(cGm[static_cast<uint64_t>(mStart) * tilingData.N + nStart]);
+            }
         }
     }
     mm.End();
