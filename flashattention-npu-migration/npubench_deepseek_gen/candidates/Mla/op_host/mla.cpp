@@ -25,6 +25,7 @@ BEGIN_TILING_DATA_DEF(MlaTilingData)
     TILING_DATA_FIELD_DEF(uint32_t, dtypeCode);  // 0: fp16, 1: bf16
     TILING_DATA_FIELD_DEF(uint32_t, usedCores);  // number of AIC groups (2 AIV workers per AIC)
     TILING_DATA_FIELD_DEF(uint32_t, numSplits);  // Split-KV factor (1 = no split, 2/3 = parallel KV split + L2 merge)
+    TILING_DATA_FIELD_DEF(uint32_t, maxTileS);   // 256 when pairing physically adjacent 128-token KV blocks, else blockSize
     TILING_DATA_FIELD_DEF(uint32_t, workerWsBytes);
     TILING_DATA_FIELD_DEF(uint64_t, splitWsOffset);
     TILING_DATA_FIELD_DEF(float, scale);
@@ -124,45 +125,48 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     }
     uint64_t totalTasks = baseTasks * numSplits;
     uint32_t usedCores = static_cast<uint32_t>(std::min<uint64_t>(aicNum, std::max<uint64_t>(1, totalTasks)));
+    // Pair physically adjacent 128-token KV blocks into 256-token Cube tiles whenever >= 2 KV blocks exist
+    // (cuts Cube IterateAll launches, FixPipe oTileWs writes, and oAccGm L2 R+W in HALF!).
+    uint32_t maxTileS = (blockSize == 128U && minKvBlocks >= 2U) ? 256U : blockSize;
 
     ge::DataType dt = context->GetInputDesc(0)->GetDataType();
     uint32_t dtypeCode = (dt == ge::DT_BF16) ? 1 : 0;
     auto mmDt = (dtypeCode == 1) ? matmul_tiling::DataType::DT_BF16 : matmul_tiling::DataType::DT_FLOAT16;
     float scale = 1.0f / std::sqrt(static_cast<float>(headSize + headSizeRope));
 
-    // MM1: Q_nope [headChunk, headSize] x K_nope^T [headSize, blockSize] -> FP32 [headChunk, blockSize]
+    // MM1: Q_nope [headChunk, headSize] x K_nope^T [headSize, maxTileS] -> FP32 [headChunk, maxTileS]
     matmul_tiling::MatmulApiTiling qkNopeTiling(ascendcPlatform);
     qkNopeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
     qkNopeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, true);
     qkNopeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
-    qkNopeTiling.SetOrgShape(headChunk, blockSize, headSize);
-    qkNopeTiling.SetShape(headChunk, blockSize, headSize);
+    qkNopeTiling.SetOrgShape(headChunk, maxTileS, headSize);
+    qkNopeTiling.SetShape(headChunk, maxTileS, headSize);
     qkNopeTiling.SetBias(false);
     qkNopeTiling.SetBufferSpace(-1, -1, -1);
     if (qkNopeTiling.GetTiling(tiling.qkNopeTiling) == -1) {
         return ge::GRAPH_FAILED;
     }
 
-    // MM2: Q_rope [headChunk, headSizeRope] x K_rope^T [headSizeRope, blockSize] -> FP32 [headChunk, blockSize]
+    // MM2: Q_rope [headChunk, headSizeRope] x K_rope^T [headSizeRope, maxTileS] -> FP32 [headChunk, maxTileS]
     matmul_tiling::MatmulApiTiling qkRopeTiling(ascendcPlatform);
     qkRopeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
     qkRopeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, true);
     qkRopeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
-    qkRopeTiling.SetOrgShape(headChunk, blockSize, headSizeRope);
-    qkRopeTiling.SetShape(headChunk, blockSize, headSizeRope);
+    qkRopeTiling.SetOrgShape(headChunk, maxTileS, headSizeRope);
+    qkRopeTiling.SetShape(headChunk, maxTileS, headSizeRope);
     qkRopeTiling.SetBias(false);
     qkRopeTiling.SetBufferSpace(-1, -1, -1);
     if (qkRopeTiling.GetTiling(tiling.qkRopeTiling) == -1) {
         return ge::GRAPH_FAILED;
     }
 
-    // MM3: P [headChunk, blockSize] x V (=K_nope) [blockSize, headSize] -> FP32 [headChunk, headSize]
+    // MM3: P [headChunk, maxTileS] x V (=K_nope) [maxTileS, headSize] -> FP32 [headChunk, headSize]
     matmul_tiling::MatmulApiTiling pvTiling(ascendcPlatform);
     pvTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
     pvTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
     pvTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
-    pvTiling.SetOrgShape(headChunk, headSize, blockSize);
-    pvTiling.SetShape(headChunk, headSize, blockSize);
+    pvTiling.SetOrgShape(headChunk, headSize, maxTileS);
+    pvTiling.SetShape(headChunk, headSize, maxTileS);
     pvTiling.SetBias(false);
     pvTiling.SetBufferSpace(-1, -1, -1);
     if (pvTiling.GetTiling(tiling.pvTiling) == -1) {
@@ -170,8 +174,8 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     }
 
     auto align512 = [](uint64_t x) { return ((x + 511ULL) / 512ULL) * 512ULL; };
-    uint32_t sBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * blockSize * sizeof(float)));
-    uint32_t pBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * blockSize * 2U));
+    uint32_t sBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * maxTileS * sizeof(float)));
+    uint32_t pBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * maxTileS * 2U));
     uint32_t oBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * headSize * sizeof(float)));
     // mmQkRope accumulates directly onto sNopeWs via FixPipe FP32 AtomicAdd (enAtomic=1),
     // eliminating sRopeWs completely!
@@ -199,6 +203,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     tiling.set_dtypeCode(dtypeCode);
     tiling.set_usedCores(usedCores);
     tiling.set_numSplits(numSplits);
+    tiling.set_maxTileS(maxTileS);
     tiling.set_workerWsBytes(workerWsBytes);
     tiling.set_splitWsOffset(splitWsOffset);
     tiling.set_scale(scale);

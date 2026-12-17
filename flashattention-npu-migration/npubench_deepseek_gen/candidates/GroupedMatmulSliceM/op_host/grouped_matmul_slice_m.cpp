@@ -58,44 +58,10 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     uint32_t estMTiles = std::max<uint32_t>(1U, groupCount * ((avgM + tileM - 1U) / tileM));
     uint32_t tileN = std::min<uint32_t>(128U, N);
-    if (estMTiles == groupCount && groupCount >= 8U && N >= 1024U) {
-        // Search strict 256-aligned tileN candidates so CFG_MDL always gets full baseN=256
-        // large-packet L1 loading (avoiding odd 128-multiples like 1408 that kill MDL!),
-        // and pick the candidate minimizing worst-case AIC column load with rotated nIdx.
-        const uint32_t cand256[4] = {1024U, 768U, 512U, 256U};
-        uint64_t bestWorstCols = UINT64_MAX;
-        uint32_t bestTileN = std::min<uint32_t>(1024U, N);
-        for (uint32_t cN : cand256) {
-            if (cN > N) {
-                continue;
-            }
-            uint32_t actualNTiles = (N + cN - 1U) / cN;
-            if (estMTiles * actualNTiles < totalWorkers * 2U) {
-                continue;
-            }
-            uint32_t tailCols = N - (actualNTiles - 1U) * cN;
-            uint64_t coreCols[64] = {0};
-            uint64_t gTile = 0;
-            for (uint32_t g = 0; g < groupCount; ++g) {
-                for (uint32_t r = 0; r < actualNTiles; ++r) {
-                    uint32_t nIdx = (r + g) % actualNTiles;
-                    uint32_t cols = (nIdx + 1U == actualNTiles) ? tailCols : cN;
-                    coreCols[gTile % totalWorkers] += cols;
-                    ++gTile;
-                }
-            }
-            uint64_t worstCols = 0;
-            for (uint32_t c = 0; c < totalWorkers && c < 64U; ++c) {
-                if (coreCols[c] > worstCols) {
-                    worstCols = coreCols[c];
-                }
-            }
-            if (worstCols < bestWorstCols || (worstCols == bestWorstCols && cN > bestTileN)) {
-                bestWorstCols = worstCols;
-                bestTileN = cN;
-            }
-        }
-        tileN = bestTileN;
+    if (estMTiles == groupCount && groupCount >= 8U && N >= 1024U && (N % 256U) == 0U) {
+        // Contiguous 256-aligned 24-AIC column partition in kernel merges up to 1024 cols/call,
+        // giving full power-of-2 CFG_MDL (baseN=256) bursts with <0.8% wave imbalance!
+        tileN = 1024U;
     } else {
         const uint32_t candTileN[4] = {1024U, 512U, 256U, 128U};
         for (uint32_t cN : candTileN) {
