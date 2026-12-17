@@ -411,37 +411,21 @@ def main():
     fused_tasks_root = script_dir / 'fused_tasks'
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
-    run_dir = args.work_dir / 'runs'
     cfg_name = '.agent_fused_w8a8_config.yaml'
-    cfg_path = npubench_dir / cfg_name
-    cfg_path.write_text(
-        '\n'.join([
-            'run_dir: ' + str(run_dir),
-            'src_dir: src',
-            'build_dir: build',
-            'log_dir: log',
-            'n_sample: 1',
-            'n_case: 1',
-            'test_mode: dynamic',
-            'template_mode: kernel_only',
-            'compile:',
-            '  mode: msopgen',
-            '  max_workers: 2',
-            'chat:',
-            '  model_path: ""',
-            '  api_model: ""',
-            '  api_max_retries: 1',
-            '  api_retry_delay: 1',
-            '  temperature: 0.0',
-            '  max_tokens: 1024',
-            'precision:',
-            '  max_workers: 1',
-            '  verbose: false',
-            'performance:',
-            '  max_workers: 1',
-            '  warmup: 5',
-            '  repeat: 10',
-        ]) + '\n',
+    (npubench_dir / cfg_name).write_text(
+        f'run_dir: "{(args.work_dir / "runs").resolve()}"\n'
+        f'src_dir: "src"\nlog_dir: "log"\nbuild_dir: "build"\nencoding: "utf-8"\n'
+        f'n_sample: 1\nn_case: 1\nshow_result_log_file: False\n'
+        f'static_shape_mode: False\nkernel_only_mode: True\n'
+        f'chat:\n  active: False\n  api_model: "vllm"\n  api_max_retries: 1\n'
+        f'  api_retry_delay: 1\n  model_path: ""\n  num_processes: 1\n'
+        f'  timeout: 600\n  temperature: 0.0\n  max_tokens: 16384\n'
+        f'compile:\n  mode: "msopgen"\n  common_dir: "{(npubench_dir / "libs/common_include").resolve()}"\n'
+        f'  timeout: 400\n  num_processes: 2\n'
+        f'eval:\n  verbose: False\n  gpu_devices: [{args.device}]\n'
+        f'  num_perf_trials: 100\n  num_correct_trials: 1\n'
+        f'  max_rel_error: 0.001\n  max_abs_error: 0.001\n'
+        f'  timeout_perf: 120\n  timeout_precision: 300\n',
         encoding='utf-8',
     )
 
@@ -451,10 +435,10 @@ def main():
     sys.argv = [sys.argv[0], '-config', cfg_name, '-test_mode', 'dynamic', '-template_mode', 'kernel_only']
 
     from framework.task_object import TaskObject
-    from framework.batch_compile import compile_single
+    from framework.batch_compile import batch_compile
 
     task_objs = {}
-    print('[1/3] Compiling Agent Fused Quantized Ascend C Ops...', flush=True)
+    task_list = []
     for op in FUSED_OPS:
         src_task = fused_tasks_root / 'level2' / 'Fusion' / op
         dst_task = args.work_dir / 'tasks' / 'level2' / 'Fusion' / op
@@ -462,9 +446,16 @@ def main():
             if dst_task.exists():
                 shutil.rmtree(dst_task)
             shutil.copytree(src_task, dst_task)
-        t = TaskObject(str(dst_task), sample_id=0)
-        if not args.skip_compile:
-            compile_single(t)
+        t = TaskObject(str(dst_task.resolve()), sample_id=0)
+        task_objs[op] = t
+        task_list.append(t)
+
+    if not args.skip_compile:
+        print('[1/3] Compiling Agent Fused Quantized Ascend C Ops...', flush=True)
+        batch_compile(task_list)
+
+    for op in FUSED_OPS:
+        t = task_objs[op]
         ok = bool(t.check_compile_success()[0])
         print(f'  COMPILE {op:<30}: {"PASS" if ok else "FAIL"}', flush=True)
         if not ok:
@@ -472,7 +463,6 @@ def main():
             print(tail_file(t.compile_log_path, 60), flush=True)
             os.chdir(old_cwd)
             return 1
-        task_objs[op] = t
 
     os.chdir(old_cwd)
 
