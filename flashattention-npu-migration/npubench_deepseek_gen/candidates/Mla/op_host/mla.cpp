@@ -173,9 +173,9 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t sBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * blockSize * sizeof(float)));
     uint32_t pBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * blockSize * 2U));
     uint32_t oBytes = static_cast<uint32_t>(align512(static_cast<uint64_t>(headChunk) * headSize * sizeof(float)));
-    // When numSplits == 1, worker workspace holds sNope + sRope + p + oTile + oAcc.
-    // When numSplits > 1, oAcc is aliased directly to splitOGm[taskIdx] (zero copy & less L2 footprint!).
-    uint32_t workerWsBytes = sBytes * 2U + pBytes + oBytes * ((numSplits == 1U) ? 2U : 1U);
+    // mmQkRope accumulates directly onto sNopeWs via FixPipe FP32 AtomicAdd (enAtomic=1),
+    // eliminating sRopeWs completely!
+    uint32_t workerWsBytes = sBytes + pBytes + oBytes * ((numSplits == 1U) ? 2U : 1U);
 
     uint64_t splitWsOffset = align512(static_cast<uint64_t>(usedCores) * 2ULL * workerWsBytes);
     uint64_t splitWsBytes = 0ULL;

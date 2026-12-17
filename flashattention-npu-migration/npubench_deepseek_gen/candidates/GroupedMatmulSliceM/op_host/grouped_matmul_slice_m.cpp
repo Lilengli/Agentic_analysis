@@ -59,14 +59,14 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t estMTiles = std::max<uint32_t>(1U, groupCount * ((avgM + tileM - 1U) / tileM));
     uint32_t tileN = std::min<uint32_t>(128U, N);
     if (estMTiles == groupCount && groupCount >= 8U && N >= 1024U) {
-        // Minimize worst-case AIC column load across 128-aligned tileN in [512, 1536]
-        // (with per-group rotated nIdx in kernel so tail columns spread evenly across all 24 AICs).
+        // Search strict 256-aligned tileN candidates so CFG_MDL always gets full baseN=256
+        // large-packet L1 loading (avoiding odd 128-multiples like 1408 that kill MDL!),
+        // and pick the candidate minimizing worst-case AIC column load with rotated nIdx.
+        const uint32_t cand256[4] = {1024U, 768U, 512U, 256U};
         uint64_t bestWorstCols = UINT64_MAX;
         uint32_t bestTileN = std::min<uint32_t>(1024U, N);
-        for (uint32_t nTilesCand = 2U; nTilesCand <= 12U; ++nTilesCand) {
-            uint32_t rawTN = (N + nTilesCand - 1U) / nTilesCand;
-            uint32_t cN = ((rawTN + 127U) / 128U) * 128U;
-            if (cN < 512U || cN > 1536U || cN > N) {
+        for (uint32_t cN : cand256) {
+            if (cN > N) {
                 continue;
             }
             uint32_t actualNTiles = (N + cN - 1U) / cN;
