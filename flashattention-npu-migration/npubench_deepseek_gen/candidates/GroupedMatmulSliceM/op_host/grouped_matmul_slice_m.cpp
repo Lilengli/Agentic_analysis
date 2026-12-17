@@ -58,11 +58,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     uint32_t estMTiles = std::max<uint32_t>(1U, groupCount * ((avgM + tileM - 1U) / tileM));
     uint32_t tileN = std::min<uint32_t>(128U, N);
-    if (estMTiles == groupCount && groupCount >= 8U && N >= 2048U && (N % 2048U) == 0U &&
-        (estMTiles * (N / 2048U) >= totalWorkers * 4U)) {
-        // Power-of-2 tileN=2048 (e.g. w13 N=4096): halves IterateAll FixPipe drains & doubles L1 A reuse!
-        tileN = 2048U;
-    } else if (estMTiles == groupCount && groupCount >= 8U && N >= 1024U && (N % 256U) == 0U) {
+    if (estMTiles == groupCount && groupCount >= 8U && N >= 1024U && (N % 256U) == 0U) {
         tileN = 1024U;
     } else {
         const uint32_t candTileN[4] = {1024U, 512U, 256U, 128U};
