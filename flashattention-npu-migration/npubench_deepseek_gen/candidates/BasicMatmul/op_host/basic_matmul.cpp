@@ -4,6 +4,7 @@
 #include "tiling/tiling_api.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 namespace optiling {
 
@@ -103,37 +104,44 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         usedCores = std::min<uint32_t>(aicNum, std::max<uint32_t>(1U, totalTiles));
     }
 
-    struct TilingCacheEntry {
+    // Cache the serialized raw tiling bytes (pure POD memcpy; never copy TCubeTiling/TilingDef structs
+    // because TilingDef holds internal pointers to its own member fields!).
+    struct RawTilingCacheEntry {
         uint32_t M = 0, K = 0, N = 0;
-        TCubeTiling cubeTiling{};
+        uint32_t usedCores = 0;
+        size_t dataSize = 0;
+        uint8_t rawBytes[2048];
         bool valid = false;
     };
-    static thread_local TilingCacheEntry cache[16];
+    static thread_local RawTilingCacheEntry cache[16];
     static thread_local uint32_t nextSlot = 0U;
 
-    bool hit = false;
     for (uint32_t i = 0; i < 16U; ++i) {
-        if (cache[i].valid && cache[i].M == M && cache[i].K == K && cache[i].N == N) {
-            tiling.cubeTilingData = cache[i].cubeTiling;
-            hit = true;
-            break;
+        if (cache[i].valid && cache[i].M == M && cache[i].K == K && cache[i].N == N &&
+            cache[i].dataSize <= context->GetRawTilingData()->GetCapacity()) {
+            std::memcpy(context->GetRawTilingData()->GetData(), cache[i].rawBytes, cache[i].dataSize);
+            context->GetRawTilingData()->SetDataSize(cache[i].dataSize);
+            context->SetBlockDim(cache[i].usedCores);
+            size_t *ws = context->GetWorkspaceSizes(1);
+            if (ws != nullptr) {
+                size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+                ws[0] = sysWorkspaceSize + 16 * 1024 * 1024;
+            }
+            return ge::GRAPH_SUCCESS;
         }
     }
-    if (!hit) {
-        matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
-        cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-        cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-        cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
-        cubeTiling.SetOrgShape(M, N, K);
-        cubeTiling.SetShape(tileM, tilingShapeN, K);
-        cubeTiling.SetBias(false);
-        cubeTiling.SetBufferSpace(-1, -1, -1);
 
-        if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) {
-            return ge::GRAPH_FAILED;
-        }
-        cache[nextSlot] = {M, K, N, tiling.cubeTilingData, true};
-        nextSlot = (nextSlot + 1U) & 15U;
+    matmul_tiling::MatmulApiTiling cubeTiling(ascendcPlatform);
+    cubeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+    cubeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+    cubeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
+    cubeTiling.SetOrgShape(M, N, K);
+    cubeTiling.SetShape(tileM, tilingShapeN, K);
+    cubeTiling.SetBias(false);
+    cubeTiling.SetBufferSpace(-1, -1, -1);
+
+    if (cubeTiling.GetTiling(tiling.cubeTilingData) == -1) {
+        return ge::GRAPH_FAILED;
     }
 
     tiling.set_M(M);
@@ -151,7 +159,19 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     context->SetBlockDim(usedCores);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+    size_t dataSize = tiling.GetDataSize();
+    context->GetRawTilingData()->SetDataSize(dataSize);
+
+    if (dataSize <= sizeof(cache[0].rawBytes)) {
+        cache[nextSlot].M = M;
+        cache[nextSlot].K = K;
+        cache[nextSlot].N = N;
+        cache[nextSlot].usedCores = usedCores;
+        cache[nextSlot].dataSize = dataSize;
+        std::memcpy(cache[nextSlot].rawBytes, context->GetRawTilingData()->GetData(), dataSize);
+        cache[nextSlot].valid = true;
+        nextSlot = (nextSlot + 1U) & 15U;
+    }
 
     size_t *ws = context->GetWorkspaceSizes(1);
     if (ws != nullptr) {
