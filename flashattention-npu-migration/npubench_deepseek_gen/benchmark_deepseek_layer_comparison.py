@@ -143,6 +143,12 @@ def run_op_worker(args):
             max_abs = float((ref_f - gen_f).abs().max().item()) if finite else float('nan')
             max_ref = float(ref_f.abs().max().item()) + 1e-6
             rel_err = max_abs / max_ref if finite else float('nan')
+            if (not finite) or rel_err > 2e-3:
+                print(f'  [debug {stage_name}] ref_shape={tuple(ref_out.shape)} gen_shape={tuple(gen_out.shape)} max_abs={max_abs:.6f} rel={rel_err:.6f}', flush=True)
+                if ref_out.dim() == 3:
+                    for hh in range(min(4, ref_out.shape[1])):
+                        hd = (ref_out[0, hh].float() - gen_out[0, hh].float()).abs().max().item()
+                        print(f'    b0 h{hh}: max_diff={hd:.6f} ref[:3]={ref_out[0,hh,:3].float().cpu().tolist()} gen[:3]={gen_out[0,hh,:3].float().cpu().tolist()}', flush=True)
 
         exp_us, exp_pmu = bench_and_profile(
             torch, torch_npu, expert_fn, args.warmup, args.repeat, args.profile, f'exp_{stage_name}'
@@ -273,6 +279,7 @@ def main():
         default=Path('/inspire/sj-ssd3/global_user/260108540217/npu-profile-upload/NPUKernelBench'),
     )
     parser.add_argument('--work-dir', type=Path, default=Path('/tmp/npubench_deepseek_all5'))
+    parser.add_argument('--ops', type=str, nargs='+', default=ALL_OPS)
     parser.add_argument('--skip-compile', action='store_true')
     parser.add_argument('--batch', type=int, default=16)
     parser.add_argument('--seq-kv', type=int, default=2048,
@@ -336,7 +343,7 @@ def main():
     from framework.batch_compile import batch_compile
 
     task_objs = []
-    for op in ALL_OPS:
+    for op in args.ops:
         orig_task = find_task_dir(npubench_dir, op)
         rel_task = orig_task.relative_to(npubench_dir / 'tasks')
         shadow_task = args.work_dir / 'tasks' / rel_task
