@@ -1,6 +1,7 @@
 #include "register/op_def_registry.h"
 #include "register/tilingdata_base.h"
 #include "tiling/platform/platform_ascendc.h"
+#include "tiling/tiling_api.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -19,12 +20,18 @@ BEGIN_TILING_DATA_DEF(MlaTilingData)
     TILING_DATA_FIELD_DEF(uint32_t, numBlocks);
     TILING_DATA_FIELD_DEF(uint32_t, blockSize);
     TILING_DATA_FIELD_DEF(uint32_t, maxBlocksPerSeq);
+    TILING_DATA_FIELD_DEF(uint32_t, headChunk);
+    TILING_DATA_FIELD_DEF(uint32_t, headChunks);
     TILING_DATA_FIELD_DEF(uint32_t, dtypeCode);  // 0: fp16, 1: bf16
-    TILING_DATA_FIELD_DEF(uint32_t, usedCores);
+    TILING_DATA_FIELD_DEF(uint32_t, usedCores);  // number of AIC groups (2 AIV workers per AIC)
+    TILING_DATA_FIELD_DEF(uint32_t, workerWsBytes);
     TILING_DATA_FIELD_DEF(float, scale);
     TILING_DATA_FIELD_DEF_ARR(uint32_t, 64, qSeqLens);
     TILING_DATA_FIELD_DEF_ARR(uint32_t, 64, kSeqLens);
     TILING_DATA_FIELD_DEF_ARR(uint32_t, 64, cuQSeqLens);
+    TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, qkNopeTiling);
+    TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, qkRopeTiling);
+    TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, pvTiling);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(Mla, MlaTilingData)
@@ -55,7 +62,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t batch = static_cast<uint32_t>(bt.GetDim(0));
     uint32_t maxBlocksPerSeq = static_cast<uint32_t>(bt.GetDim(1));
 
-    if (batch > kMaxBatch) {
+    if (batch > kMaxBatch || kvHeads != 1) {
         return ge::GRAPH_FAILED;
     }
 
@@ -83,14 +90,67 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         cu += qLens[i];
     }
 
+    // Tile across heads in chunks of 32 so:
+    //  - 16 requests x 4 head chunks = 64 tasks -> saturates all 24 AIC + 48 AIV
+    //  - Per-worker O_acc [32, 512] FP32 = 64 KB stays UB-resident across all KV blocks
+    //  - Per-worker L2 relay workspace = 104 KB (48 workers = 5.0 MB << 192 MB L2)
+    uint32_t headChunk = std::min<uint32_t>(32, numHeads);
+    uint32_t headChunks = (numHeads + headChunk - 1) / headChunk;
+    uint64_t totalTasks = static_cast<uint64_t>(totalQ) * headChunks;
+
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
-    uint64_t totalTasks = static_cast<uint64_t>(totalQ) * numHeads;
-    uint32_t usedCores = static_cast<uint32_t>(std::min<uint64_t>(aivNum, std::max<uint64_t>(1, totalTasks)));
+    uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
+    uint32_t usedCores = static_cast<uint32_t>(std::min<uint64_t>(aicNum, std::max<uint64_t>(1, (totalTasks + 1) / 2)));
 
     ge::DataType dt = context->GetInputDesc(0)->GetDataType();
     uint32_t dtypeCode = (dt == ge::DT_BF16) ? 1 : 0;
+    auto mmDt = (dtypeCode == 1) ? matmul_tiling::DataType::DT_BF16 : matmul_tiling::DataType::DT_FLOAT16;
     float scale = 1.0f / std::sqrt(static_cast<float>(headSize + headSizeRope));
+
+    // MM1: Q_nope [headChunk, headSize] x K_nope^T [headSize, blockSize] -> FP32 [headChunk, blockSize]
+    matmul_tiling::MatmulApiTiling qkNopeTiling(ascendcPlatform);
+    qkNopeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
+    qkNopeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, true);
+    qkNopeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
+    qkNopeTiling.SetOrgShape(headChunk, blockSize, headSize);
+    qkNopeTiling.SetShape(headChunk, blockSize, headSize);
+    qkNopeTiling.SetBias(false);
+    qkNopeTiling.SetBufferSpace(-1, -1, -1);
+    if (qkNopeTiling.GetTiling(tiling.qkNopeTiling) == -1) {
+        return ge::GRAPH_FAILED;
+    }
+
+    // MM2: Q_rope [headChunk, headSizeRope] x K_rope^T [headSizeRope, blockSize] -> FP32 [headChunk, blockSize]
+    matmul_tiling::MatmulApiTiling qkRopeTiling(ascendcPlatform);
+    qkRopeTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
+    qkRopeTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, true);
+    qkRopeTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
+    qkRopeTiling.SetOrgShape(headChunk, blockSize, headSizeRope);
+    qkRopeTiling.SetShape(headChunk, blockSize, headSizeRope);
+    qkRopeTiling.SetBias(false);
+    qkRopeTiling.SetBufferSpace(-1, -1, -1);
+    if (qkRopeTiling.GetTiling(tiling.qkRopeTiling) == -1) {
+        return ge::GRAPH_FAILED;
+    }
+
+    // MM3: P [headChunk, blockSize] x V (=K_nope) [blockSize, headSize] -> FP32 [headChunk, headSize]
+    matmul_tiling::MatmulApiTiling pvTiling(ascendcPlatform);
+    pvTiling.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
+    pvTiling.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, mmDt, false);
+    pvTiling.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
+    pvTiling.SetOrgShape(headChunk, headSize, blockSize);
+    pvTiling.SetShape(headChunk, headSize, blockSize);
+    pvTiling.SetBias(false);
+    pvTiling.SetBufferSpace(-1, -1, -1);
+    if (pvTiling.GetTiling(tiling.pvTiling) == -1) {
+        return ge::GRAPH_FAILED;
+    }
+
+    auto align512 = [](uint32_t x) { return ((x + 511U) / 512U) * 512U; };
+    uint32_t sBytes = align512(headChunk * blockSize * sizeof(float));
+    uint32_t pBytes = align512(headChunk * blockSize * 2U);
+    uint32_t oBytes = align512(headChunk * headSize * sizeof(float));
+    uint32_t workerWsBytes = sBytes * 2U + pBytes + oBytes;
 
     tiling.set_batch(batch);
     tiling.set_totalQ(totalQ);
@@ -101,8 +161,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     tiling.set_numBlocks(numBlocks);
     tiling.set_blockSize(blockSize);
     tiling.set_maxBlocksPerSeq(maxBlocksPerSeq);
+    tiling.set_headChunk(headChunk);
+    tiling.set_headChunks(headChunks);
     tiling.set_dtypeCode(dtypeCode);
     tiling.set_usedCores(usedCores);
+    tiling.set_workerWsBytes(workerWsBytes);
     tiling.set_scale(scale);
     tiling.set_qSeqLens(qLens);
     tiling.set_kSeqLens(kLens);
@@ -111,9 +174,12 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     context->SetBlockDim(usedCores);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+
     size_t *ws = context->GetWorkspaceSizes(1);
     if (ws != nullptr) {
-        ws[0] = 0;
+        size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+        size_t userWorkspaceSize = static_cast<size_t>(usedCores) * 2U * workerWsBytes;
+        ws[0] = sysWorkspaceSize + userWorkspaceSize + 16 * 1024 * 1024;
     }
     return ge::GRAPH_SUCCESS;
 }

@@ -1,163 +1,229 @@
 #include "kernel_operator.h"
+#include "lib/matmul_intf.h"
 
 using namespace AscendC;
 
 template <typename T>
-class MlaKernel {
-public:
-    __aicore__ inline MlaKernel() {}
+__aicore__ inline void RunMlaMix(
+    GM_ADDR query_nope, GM_ADDR query_rope, GM_ADDR kv_nope_cache,
+    GM_ADDR kv_rope_cache, GM_ADDR block_tables, GM_ADDR out,
+    GM_ADDR workspace, const MlaTilingData &t)
+{
+    TPipe pipe;
+    using AType = matmul::MatmulType<TPosition::GM, CubeFormat::ND, T, false>;
+    using BTypeT = matmul::MatmulType<TPosition::GM, CubeFormat::ND, T, true>;
+    using BTypeN = matmul::MatmulType<TPosition::GM, CubeFormat::ND, T, false>;
+    using CTypeF = matmul::MatmulType<TPosition::GM, CubeFormat::ND, float>;
 
-    __aicore__ inline void Init(GM_ADDR queryNope, GM_ADDR queryRope,
-                                GM_ADDR kvNopeCache, GM_ADDR kvRopeCache,
-                                GM_ADDR blockTables, GM_ADDR out,
-                                const MlaTilingData &t)
-    {
-        t_ = t;
-        uint64_t qNopeElems = static_cast<uint64_t>(t_.totalQ) * t_.numHeads * t_.headSize;
-        uint64_t qRopeElems = static_cast<uint64_t>(t_.totalQ) * t_.numHeads * t_.headSizeRope;
-        uint64_t kvNopeElems = static_cast<uint64_t>(t_.numBlocks) * t_.blockSize * t_.kvHeads * t_.headSize;
-        uint64_t kvRopeElems = static_cast<uint64_t>(t_.numBlocks) * t_.blockSize * t_.kvHeads * t_.headSizeRope;
+    matmul::Matmul<AType, BTypeT, CTypeF> mmQkNope;
+    matmul::Matmul<AType, BTypeT, CTypeF> mmQkRope;
+    matmul::Matmul<AType, BTypeN, CTypeF> mmPv;
 
-        qNopeGm_.SetGlobalBuffer((__gm__ T *)queryNope, qNopeElems);
-        qRopeGm_.SetGlobalBuffer((__gm__ T *)queryRope, qRopeElems);
-        kvNopeGm_.SetGlobalBuffer((__gm__ T *)kvNopeCache, kvNopeElems);
-        kvRopeGm_.SetGlobalBuffer((__gm__ T *)kvRopeCache, kvRopeElems);
-        btGm_.SetGlobalBuffer((__gm__ int32_t *)blockTables, static_cast<uint64_t>(t_.batch) * t_.maxBlocksPerSeq);
-        outGm_.SetGlobalBuffer((__gm__ T *)out, qNopeElems);
+    REGIST_MATMUL_OBJ(
+        &pipe, GetSysWorkSpacePtr(),
+        mmQkNope, &t.qkNopeTiling,
+        mmQkRope, &t.qkRopeTiling,
+        mmPv, &t.pvTiling);
 
-        uint32_t nopeAligned = ((t_.headSize + 15) / 16) * 16;
-        uint32_t ropeAligned = ((t_.headSizeRope + 15) / 16) * 16;
-
-        pipe_.InitBuffer(rawNopeBuf_, nopeAligned * sizeof(T));
-        pipe_.InitBuffer(rawRopeBuf_, ropeAligned * sizeof(T));
-        pipe_.InitBuffer(qNopeFp32Buf_, nopeAligned * sizeof(float));
-        pipe_.InitBuffer(qRopeFp32Buf_, ropeAligned * sizeof(float));
-        pipe_.InitBuffer(kNopeFp32Buf_, nopeAligned * sizeof(float));
-        pipe_.InitBuffer(kRopeFp32Buf_, ropeAligned * sizeof(float));
-        pipe_.InitBuffer(oAccBuf_, nopeAligned * sizeof(float));
-        pipe_.InitBuffer(tmpBuf_, nopeAligned * sizeof(float));
-        pipe_.InitBuffer(workBuf_, nopeAligned * sizeof(float));
-        pipe_.InitBuffer(expInBuf_, 32);
-        pipe_.InitBuffer(expOutBuf_, 32);
+    uint32_t workerIdx = GetBlockIdx();
+    uint32_t totalWorkers = t.usedCores * 2U;
+    if (workerIdx >= totalWorkers) {
+        return;
     }
 
-    __aicore__ inline void LoadToFp32(const GlobalTensor<T> &gm, uint64_t offset, uint32_t count,
-                                      TBuf<TPosition::VECCALC> &rawBuf, LocalTensor<float> &dstFp32)
-    {
-        LocalTensor<T> raw = rawBuf.Get<T>();
-        DataCopyExtParams copyParams{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
-        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-        DataCopyPad(raw, gm[offset], copyParams, padParams);
-        PipeBarrier<PIPE_ALL>();
-        Cast(dstFp32, raw, RoundMode::CAST_NONE, count);
-        PipeBarrier<PIPE_V>();
-    }
+    uint64_t qNopeElems = static_cast<uint64_t>(t.totalQ) * t.numHeads * t.headSize;
+    uint64_t qRopeElems = static_cast<uint64_t>(t.totalQ) * t.numHeads * t.headSizeRope;
+    uint64_t kvNopeElems = static_cast<uint64_t>(t.numBlocks) * t.blockSize * t.headSize;
+    uint64_t kvRopeElems = static_cast<uint64_t>(t.numBlocks) * t.blockSize * t.headSizeRope;
 
-    __aicore__ inline void Process()
-    {
-        uint32_t coreIdx = GetBlockIdx();
-        uint64_t totalTasks = static_cast<uint64_t>(t_.totalQ) * t_.numHeads;
-        uint32_t groupSize = t_.numHeads / t_.kvHeads;
+    GlobalTensor<T> qNopeGm, qRopeGm, kvNopeGm, kvRopeGm, outGm;
+    GlobalTensor<int32_t> btGm;
+    qNopeGm.SetGlobalBuffer((__gm__ T *)query_nope, qNopeElems);
+    qRopeGm.SetGlobalBuffer((__gm__ T *)query_rope, qRopeElems);
+    kvNopeGm.SetGlobalBuffer((__gm__ T *)kv_nope_cache, kvNopeElems);
+    kvRopeGm.SetGlobalBuffer((__gm__ T *)kv_rope_cache, kvRopeElems);
+    btGm.SetGlobalBuffer((__gm__ int32_t *)block_tables, static_cast<uint64_t>(t.batch) * t.maxBlocksPerSeq);
+    outGm.SetGlobalBuffer((__gm__ T *)out, qNopeElems);
 
-        LocalTensor<float> qNope = qNopeFp32Buf_.Get<float>();
-        LocalTensor<float> qRope = qRopeFp32Buf_.Get<float>();
-        LocalTensor<float> kNope = kNopeFp32Buf_.Get<float>();
-        LocalTensor<float> kRope = kRopeFp32Buf_.Get<float>();
-        LocalTensor<float> oAcc = oAccBuf_.Get<float>();
-        LocalTensor<float> tmp = tmpBuf_.Get<float>();
-        LocalTensor<float> work = workBuf_.Get<float>();
-        LocalTensor<float> expIn = expInBuf_.Get<float>();
-        LocalTensor<float> expOut = expOutBuf_.Get<float>();
-        LocalTensor<T> rawOut = rawNopeBuf_.Get<T>();
+    // Per-worker L2-resident relay workspace slices
+    auto align512 = [](uint32_t x) { return ((x + 511U) / 512U) * 512U; };
+    uint32_t sBytes = align512(t.headChunk * t.blockSize * sizeof(float));
+    uint32_t pBytes = align512(t.headChunk * t.blockSize * sizeof(T));
+    uint32_t oBytes = align512(t.headChunk * t.headSize * sizeof(float));
 
-        for (uint64_t taskIdx = coreIdx; taskIdx < totalTasks; taskIdx += t_.usedCores) {
-            uint32_t qTok = static_cast<uint32_t>(taskIdx / t_.numHeads);
-            uint32_t headIdx = static_cast<uint32_t>(taskIdx % t_.numHeads);
-            uint32_t kvHeadIdx = headIdx / groupSize;
+    GM_ADDR userWs = GetUserWorkspace(workspace);
+    GM_ADDR myWs = userWs + static_cast<uint64_t>(workerIdx) * t.workerWsBytes;
+    GlobalTensor<float> sNopeWs, sRopeWs, oTileWs;
+    GlobalTensor<T> pWs;
+    sNopeWs.SetGlobalBuffer((__gm__ float *)myWs, sBytes / sizeof(float));
+    sRopeWs.SetGlobalBuffer((__gm__ float *)(myWs + sBytes), sBytes / sizeof(float));
+    pWs.SetGlobalBuffer((__gm__ T *)(myWs + sBytes * 2U), pBytes / sizeof(T));
+    oTileWs.SetGlobalBuffer((__gm__ float *)(myWs + sBytes * 2U + pBytes), oBytes / sizeof(float));
 
-            // Locate batch index for this query token
-            uint32_t bIdx = 0;
-            for (uint32_t b = 0; b < t_.batch; ++b) {
-                if (qTok >= t_.cuQSeqLens[b] && qTok < t_.cuQSeqLens[b] + t_.qSeqLens[b]) {
-                    bIdx = b;
-                    break;
-                }
+    // UB buffers (total ~148 KB < 192 KB for headChunk=32, blockSize=128, headSize=512):
+    //   oAccBuf:  32 * 512 * 4 = 64 KB (UB-resident across all KV blocks!)
+    //   oRowBuf:  4  * 512 * 4 = 8 KB  (stream O_tile in 4-row chunks)
+    //   sBuf1/2:  32 * 128 * 4 = 16 KB x 2 = 32 KB
+    //   pOutBuf:  32 * 128 * 2 = 8 KB
+    //   workBuf:  4  * 512 * 4 = 8 KB
+    //   outRow:   4  * 512 * 2 = 4 KB
+    //   scalar:   256 B
+    constexpr uint32_t kRowStep = 4;
+    TBuf<TPosition::VECCALC> oAccBuf, oRowBuf, sNopeBuf, sRopeBuf, pOutBuf, workBuf, outRowBuf, expInBuf, expOutBuf;
+    pipe.InitBuffer(oAccBuf, t.headChunk * t.headSize * sizeof(float));
+    pipe.InitBuffer(oRowBuf, kRowStep * t.headSize * sizeof(float));
+    pipe.InitBuffer(sNopeBuf, t.headChunk * t.blockSize * sizeof(float));
+    pipe.InitBuffer(sRopeBuf, t.headChunk * t.blockSize * sizeof(float));
+    pipe.InitBuffer(pOutBuf, t.headChunk * t.blockSize * sizeof(T));
+    pipe.InitBuffer(workBuf, kRowStep * t.headSize * sizeof(float));
+    pipe.InitBuffer(outRowBuf, kRowStep * t.headSize * sizeof(T));
+    pipe.InitBuffer(expInBuf, 256);
+    pipe.InitBuffer(expOutBuf, 256);
+
+    LocalTensor<float> oAcc = oAccBuf.Get<float>();
+    LocalTensor<float> oRow = oRowBuf.Get<float>();
+    LocalTensor<float> sNope = sNopeBuf.Get<float>();
+    LocalTensor<float> sRope = sRopeBuf.Get<float>();
+    LocalTensor<T> pOut = pOutBuf.Get<T>();
+    LocalTensor<float> work = workBuf.Get<float>();
+    LocalTensor<T> outRow = outRowBuf.Get<T>();
+    LocalTensor<float> expIn = expInBuf.Get<float>();
+    LocalTensor<float> expOut = expOutBuf.Get<float>();
+
+    float mOld[32];
+    float lAcc[32];
+    float alphaArr[32];
+
+    uint64_t totalTasks = static_cast<uint64_t>(t.totalQ) * t.headChunks;
+    uint64_t kvBlockNopeStride = static_cast<uint64_t>(t.blockSize) * t.headSize;
+    uint64_t kvBlockRopeStride = static_cast<uint64_t>(t.blockSize) * t.headSizeRope;
+
+    for (uint64_t taskIdx = workerIdx; taskIdx < totalTasks; taskIdx += totalWorkers) {
+        uint32_t qTok = static_cast<uint32_t>(taskIdx / t.headChunks);
+        uint32_t hcIdx = static_cast<uint32_t>(taskIdx % t.headChunks);
+        uint32_t hStart = hcIdx * t.headChunk;
+        uint32_t curH = (hStart + t.headChunk <= t.numHeads) ? t.headChunk : (t.numHeads - hStart);
+
+        uint32_t bIdx = 0;
+        for (uint32_t b = 0; b < t.batch; ++b) {
+            if (qTok >= t.cuQSeqLens[b] && qTok < t.cuQSeqLens[b] + t.qSeqLens[b]) {
+                bIdx = b;
+                break;
             }
-            uint32_t kLen = t_.kSeqLens[bIdx];
+        }
+        uint32_t kLen = t.kSeqLens[bIdx];
+        uint32_t numKvBlocks = (kLen + t.blockSize - 1U) / t.blockSize;
 
-            // Load Q_nope and Q_rope once
-            uint64_t qBaseIdx = static_cast<uint64_t>(qTok) * t_.numHeads + headIdx;
-            LoadToFp32(qNopeGm_, qBaseIdx * t_.headSize, t_.headSize, rawNopeBuf_, qNope);
-            LoadToFp32(qRopeGm_, qBaseIdx * t_.headSizeRope, t_.headSizeRope, rawRopeBuf_, qRope);
+        Duplicate(oAcc, 0.0f, curH * t.headSize);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t r = 0; r < curH; ++r) {
+            mOld[r] = -1e30f;
+            lAcc[r] = 0.0f;
+        }
 
-            Duplicate(oAcc, 0.0f, t_.headSize);
+        uint64_t qBase = static_cast<uint64_t>(qTok) * t.numHeads + hStart;
+        GlobalTensor<T> qNopeSlice = qNopeGm[qBase * t.headSize];
+        GlobalTensor<T> qRopeSlice = qRopeGm[qBase * t.headSizeRope];
+
+        for (uint32_t blkIdx = 0; blkIdx < numKvBlocks; ++blkIdx) {
+            uint32_t curS = (blkIdx * t.blockSize + t.blockSize <= kLen)
+                                ? t.blockSize
+                                : (kLen - blkIdx * t.blockSize);
+            int32_t physBlk = btGm.GetValue(static_cast<uint64_t>(bIdx) * t.maxBlocksPerSeq + blkIdx);
+            GlobalTensor<T> kNopeBlk = kvNopeGm[static_cast<uint64_t>(physBlk) * kvBlockNopeStride];
+            GlobalTensor<T> kRopeBlk = kvRopeGm[static_cast<uint64_t>(physBlk) * kvBlockRopeStride];
+
+            // 1. AIC Cube: S_nope = Q_nope [curH, 512] @ K_nope^T [512, curS] -> sNopeWs (stride=blockSize)
+            mmQkNope.SetTail(curH, curS, t.headSize);
+            mmQkNope.SetTensorA(qNopeSlice);
+            mmQkNope.SetTensorB(kNopeBlk, true);
+            mmQkNope.IterateAll(sNopeWs);
+
+            // 2. AIC Cube: S_rope = Q_rope [curH, 64] @ K_rope^T [64, curS] -> sRopeWs (stride=blockSize)
+            mmQkRope.SetTail(curH, curS, t.headSizeRope);
+            mmQkRope.SetTensorA(qRopeSlice);
+            mmQkRope.SetTensorB(kRopeBlk, true);
+            mmQkRope.IterateAll(sRopeWs);
+
+            // 3. AIV Vector: load S_nope & S_rope from L2 workspace, compute Online Softmax -> pWs
+            DataCopy(sNope, sNopeWs, curH * t.blockSize);
+            DataCopy(sRope, sRopeWs, curH * t.blockSize);
+            PipeBarrier<PIPE_ALL>();
+
+            Add(sNope, sNope, sRope, curH * t.blockSize);
             PipeBarrier<PIPE_V>();
-            float mOld = -1e30f;
-            float lAcc = 0.0f;
+            Muls(sNope, sNope, t.scale, curH * t.blockSize);
+            PipeBarrier<PIPE_V>();
 
-            for (uint32_t j = 0; j < kLen; ++j) {
-                uint32_t blkIdx = j / t_.blockSize;
-                uint32_t blkOff = j % t_.blockSize;
-                int32_t physBlk = btGm_.GetValue(static_cast<uint64_t>(bIdx) * t_.maxBlocksPerSeq + blkIdx);
-                uint64_t kvSlot = (static_cast<uint64_t>(physBlk) * t_.blockSize + blkOff) * t_.kvHeads + kvHeadIdx;
-
-                LoadToFp32(kvNopeGm_, kvSlot * t_.headSize, t_.headSize, rawNopeBuf_, kNope);
-                LoadToFp32(kvRopeGm_, kvSlot * t_.headSizeRope, t_.headSizeRope, rawRopeBuf_, kRope);
-
-                // Dot product: q_nope . k_nope + q_rope . k_rope
-                Mul(tmp, qNope, kNope, t_.headSize);
-                PipeBarrier<PIPE_V>();
-                ReduceSum(tmp, tmp, work, t_.headSize);
+            for (uint32_t r = 0; r < curH; ++r) {
+                LocalTensor<float> sRow = sNope[r * t.blockSize];
+                ReduceMax(work, sRow, sRope[r * t.blockSize], curS, false);
                 PipeBarrier<PIPE_ALL>();
-                float dotNope = tmp.GetValue(0);
+                float rowMax = work.GetValue(0);
+                float mNew = (rowMax > mOld[r]) ? rowMax : mOld[r];
 
-                Mul(tmp, qRope, kRope, t_.headSizeRope);
+                Adds(sRow, sRow, -mNew, curS);
                 PipeBarrier<PIPE_V>();
-                ReduceSum(tmp, tmp, work, t_.headSizeRope);
+                Exp(sRow, sRow, curS);
+                PipeBarrier<PIPE_V>();
+                ReduceSum(work, sRow, sRope[r * t.blockSize], curS);
                 PipeBarrier<PIPE_ALL>();
-                float dotRope = tmp.GetValue(0);
+                float rowSum = work.GetValue(0);
 
-                float score = (dotNope + dotRope) * t_.scale;
-                float mNew = (score > mOld) ? score : mOld;
-
-                expIn.SetValue(0, mOld - mNew);
-                expIn.SetValue(1, score - mNew);
+                expIn.SetValue(0, mOld[r] - mNew);
                 PipeBarrier<PIPE_ALL>();
                 Exp(expOut, expIn, 8);
                 PipeBarrier<PIPE_ALL>();
                 float alpha = expOut.GetValue(0);
-                float p = expOut.GetValue(1);
 
-                Muls(oAcc, oAcc, alpha, t_.headSize);
-                PipeBarrier<PIPE_V>();
-                Axpy(oAcc, kNope, p, t_.headSize);
-                PipeBarrier<PIPE_V>();
+                alphaArr[r] = alpha;
+                lAcc[r] = lAcc[r] * alpha + rowSum;
+                mOld[r] = mNew;
 
-                lAcc = lAcc * alpha + p;
-                mOld = mNew;
+                Cast(pOut[r * t.blockSize], sRow, RoundMode::CAST_RINT, curS);
             }
-
-            float invL = (lAcc > 0.0f) ? (1.0f / lAcc) : 0.0f;
-            Muls(oAcc, oAcc, invL, t_.headSize);
-            PipeBarrier<PIPE_V>();
-            Cast(rawOut, oAcc, RoundMode::CAST_RINT, t_.headSize);
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(pWs, pOut, curH * t.blockSize);
             PipeBarrier<PIPE_ALL>();
 
-            DataCopyExtParams outParams{1, static_cast<uint32_t>(t_.headSize * sizeof(T)), 0, 0, 0};
-            DataCopyPad(outGm_[qBaseIdx * t_.headSize], rawOut, outParams);
+            // 4. AIC Cube: O_tile = P [curH, curS] @ V (=K_nope) [curS, 512] -> oTileWs
+            mmPv.SetTail(curH, t.headSize, curS);
+            mmPv.SetTensorA(pWs);
+            mmPv.SetTensorB(kNopeBlk, false);
+            mmPv.IterateAll(oTileWs);
+
+            // 5. AIV Vector: rescale O_acc by alpha and accumulate O_tile in 4-row chunks
+            for (uint32_t r0 = 0; r0 < curH; r0 += kRowStep) {
+                uint32_t rCnt = (r0 + kRowStep <= curH) ? kRowStep : (curH - r0);
+                DataCopy(oRow, oTileWs[r0 * t.headSize], rCnt * t.headSize);
+                PipeBarrier<PIPE_ALL>();
+                for (uint32_t dr = 0; dr < rCnt; ++dr) {
+                    LocalTensor<float> accR = oAcc[(r0 + dr) * t.headSize];
+                    LocalTensor<float> tileR = oRow[dr * t.headSize];
+                    Muls(accR, accR, alphaArr[r0 + dr], t.headSize);
+                    PipeBarrier<PIPE_V>();
+                    Add(accR, accR, tileR, t.headSize);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+        }
+
+        // 6. Final normalize by 1 / lAcc[r], cast FP32 -> T, and store to outGm
+        for (uint32_t r0 = 0; r0 < curH; r0 += kRowStep) {
+            uint32_t rCnt = (r0 + kRowStep <= curH) ? kRowStep : (curH - r0);
+            for (uint32_t dr = 0; dr < rCnt; ++dr) {
+                float invL = (lAcc[r0 + dr] > 0.0f) ? (1.0f / lAcc[r0 + dr]) : 0.0f;
+                LocalTensor<float> accR = oAcc[(r0 + dr) * t.headSize];
+                Muls(accR, accR, invL, t.headSize);
+                PipeBarrier<PIPE_V>();
+                Cast(outRow[dr * t.headSize], accR, RoundMode::CAST_RINT, t.headSize);
+            }
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(outGm[(qBase + r0) * t.headSize], outRow, rCnt * t.headSize);
             PipeBarrier<PIPE_ALL>();
         }
     }
-
-private:
-    MlaTilingData t_;
-    TPipe pipe_;
-    TBuf<TPosition::VECCALC> rawNopeBuf_, rawRopeBuf_, qNopeFp32Buf_, qRopeFp32Buf_;
-    TBuf<TPosition::VECCALC> kNopeFp32Buf_, kRopeFp32Buf_, oAccBuf_, tmpBuf_, workBuf_;
-    TBuf<TPosition::VECCALC> expInBuf_, expOutBuf_;
-    GlobalTensor<T> qNopeGm_, qRopeGm_, kvNopeGm_, kvRopeGm_, outGm_;
-    GlobalTensor<int32_t> btGm_;
-};
+}
 
 extern "C" __global__ __aicore__ void mla(
     GM_ADDR query_nope, GM_ADDR query_rope, GM_ADDR kv_nope_cache,
@@ -165,16 +231,9 @@ extern "C" __global__ __aicore__ void mla(
     GM_ADDR workspace, GM_ADDR tiling)
 {
     GET_TILING_DATA(tilingData, tiling);
-    if (GetBlockIdx() >= tilingData.usedCores) {
-        return;
-    }
     if (tilingData.dtypeCode == 0) {
-        MlaKernel<half> op;
-        op.Init(query_nope, query_rope, kv_nope_cache, kv_rope_cache, block_tables, out, tilingData);
-        op.Process();
+        RunMlaMix<half>(query_nope, query_rope, kv_nope_cache, kv_rope_cache, block_tables, out, workspace, tilingData);
     } else {
-        MlaKernel<bfloat16_t> op;
-        op.Init(query_nope, query_rope, kv_nope_cache, kv_rope_cache, block_tables, out, tilingData);
-        op.Process();
+        RunMlaMix<bfloat16_t>(query_nope, query_rope, kv_nope_cache, kv_rope_cache, block_tables, out, workspace, tilingData);
     }
 }
