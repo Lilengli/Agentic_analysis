@@ -30,12 +30,40 @@ extern "C" __global__ __aicore__ void grouped_matmul_slice_m(
 
         uint32_t tileM = tilingData.tileM;
         uint32_t tileN = tilingData.tileN;
-        uint32_t nTiles = (tilingData.N + tileN - 1U) / tileN;
         uint64_t bGroupStride = static_cast<uint64_t>(tilingData.K) * tilingData.N;
 
-        // Zero-tail, HBM-channel-interleaved g-outer / nIdx-inner schedule:
-        // Adjacent AIC cores sweep contiguous 1024-col tiles of the SAME expert simultaneously,
-        // sharing A[expert] in L2 and saturating all 8 HBM stacks at ~1,550 GB/s!
+        // Wave-tail-eliminating HBM-interleaved schedule:
+        // When tileN==1024 and N is a multiple of 1024 (e.g. w13 N=4096, w2 N=7168),
+        // run the largest exact-multiple-of-24 prefix of experts at full tileN=1024 (e.g. 60/64 for w13!),
+        // then an exact-multiple-of-24 middle slice at tileN=512, and ONLY the final few experts at tileN=256.
+        // Preserves 100% power-of-2 baseN=256 CFG_MDL + HBM channel interleaving while slashing tail imbalance
+        // from +3.12% -> +0.78% (w13) and +1.79% -> +0.45% (w2)!
+        uint32_t gEnd1024 = tilingData.groupCount;
+        uint32_t gEnd512 = tilingData.groupCount;
+        if (tileN == 1024U && (tilingData.N % 1024U) == 0U && tilingData.groupCount >= 8U) {
+            uint32_t n1024 = tilingData.N / 1024U;
+            if (((static_cast<uint64_t>(tilingData.groupCount) * n1024) % totalWorkers) != 0ULL) {
+                uint32_t best1024 = 0U;
+                for (uint32_t g = tilingData.groupCount; g > 0U; --g) {
+                    if (((static_cast<uint64_t>(g) * n1024) % totalWorkers) == 0ULL) {
+                        best1024 = g;
+                        break;
+                    }
+                }
+                gEnd1024 = best1024;
+                uint32_t remAfter1024 = tilingData.groupCount - gEnd1024;
+                uint32_t n512 = tilingData.N / 512U;
+                uint32_t best512 = 0U;
+                for (uint32_t g = remAfter1024; g > 0U; --g) {
+                    if (((static_cast<uint64_t>(g) * n512) % totalWorkers) == 0ULL) {
+                        best512 = g;
+                        break;
+                    }
+                }
+                gEnd512 = gEnd1024 + best512;
+            }
+        }
+
         uint64_t prevEnd = 0ULL;
         uint64_t globalTileIdx = 0ULL;
 
@@ -47,14 +75,22 @@ extern "C" __global__ __aicore__ void grouped_matmul_slice_m(
             uint64_t mGroup = curEnd - prevEnd;
             uint64_t mTiles = (mGroup + tileM - 1U) / tileM;
 
+            uint32_t curTileN = tileN;
+            if (g >= gEnd512) {
+                curTileN = 256U;
+            } else if (g >= gEnd1024) {
+                curTileN = 512U;
+            }
+            uint32_t nTiles = (tilingData.N + curTileN - 1U) / curTileN;
+
             for (uint64_t mIdx = 0; mIdx < mTiles; ++mIdx) {
                 uint64_t mOff = mIdx * tileM;
                 uint32_t curM = (mOff + tileM <= mGroup) ? tileM : static_cast<uint32_t>(mGroup - mOff);
                 for (uint32_t rawN = 0; rawN < nTiles; ++rawN) {
                     if ((globalTileIdx % totalWorkers) == coreIdx) {
                         uint32_t nIdx = (rawN + g) % nTiles;
-                        uint32_t nOff = nIdx * tileN;
-                        uint32_t curN = (nOff + tileN <= tilingData.N) ? tileN : (tilingData.N - nOff);
+                        uint32_t nOff = nIdx * curTileN;
+                        uint32_t curN = (nOff + curTileN <= tilingData.N) ? curTileN : (tilingData.N - nOff);
 
                         mm.SetTail(curM, curN, tilingData.K);
                         mm.SetTensorA(aGm[(prevEnd + mOff) * tilingData.K]);

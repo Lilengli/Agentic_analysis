@@ -61,9 +61,9 @@ __aicore__ inline void RunMlaMix(
         oAccLocalWs.SetGlobalBuffer((__gm__ float *)(myWs + sBytes + pBytes + oBytes), oBytes / sizeof(float));
     }
 
-    // UB buffers (total ~132.5 KB < 192 KB, supports headChunk up to 128 & maxTileS up to 512!):
+    // UB buffers (total ~132.5 KB < 192 KB, supports headChunk up to 128 & maxTileS up to 768!):
     //   bufA (64 KB):
-    //     - Softmax: sBuf (smStep * sStride * 4 <= 64 KB: 32x512=64KB, 32x256=32KB, 64x128=32KB)
+    //     - Softmax: sBuf (smStep * sStride * 4 <= 64 KB: 16x768=48KB, 32x512=64KB, 32x256=32KB, 64x128=32KB)
     //     - O_acc accumulate / normalize / merge: oAccRow (32 x 512 x 4 = 64 KB)
     //   bufB (64 KB):
     //     - Softmax: pOut [bytes 0..32767] (<= 32 KB) + sFold / sTailWork [bytes 32768..65535] (<= 32 KB)
@@ -72,7 +72,7 @@ __aicore__ inline void RunMlaMix(
     //   vec/work: 4.5 KB (128 floats each)
     constexpr uint32_t kRowStep = 32U;
     constexpr uint32_t kBufBytes = 65536U;  // 64 KB
-    uint32_t smStep = (sStride >= 256U) ? 32U : 64U;
+    uint32_t smStep = (sStride > 512U) ? 16U : ((sStride >= 256U) ? 32U : 64U);
 
     TBuf<TPosition::VECCALC> bufA, bufB, workBuf;
     TBuf<TPosition::VECCALC> mOldBuf, mNewBuf, mRowBuf, lAccBuf, rowSumBuf, expInBuf, expOutBuf;
