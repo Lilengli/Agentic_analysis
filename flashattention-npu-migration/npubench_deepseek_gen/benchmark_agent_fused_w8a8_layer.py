@@ -45,11 +45,16 @@ def load_so_module(so_path: str):
 
 def run_benchmark_worker(args):
     import ctypes
-    # Preload both custom libcust_opapi.so with RTLD_GLOBAL before torch_npu so RTLD_DEFAULT
-    # exposes both aclnnFusedAddRmsNormDynamicQuant and aclnnFusedSwiGluDynamicQuant!
-    for opapi_so in [args.opapi_norm, args.opapi_swiglu]:
-        if opapi_so and Path(opapi_so).is_file():
-            ctypes.CDLL(opapi_so, mode=ctypes.RTLD_GLOBAL)
+    # Load both custom opapi libraries with distinct DT_SONAMEs into RTLD_GLOBAL so glibc
+    # never deduplicates the second libcust_opapi.so and RTLD_DEFAULT exposes BOTH aclnn* ops!
+    if args.opapi_norm and Path(args.opapi_norm).is_file():
+        ctypes.CDLL(args.opapi_norm, mode=ctypes.RTLD_GLOBAL)
+    if args.opapi_swiglu and Path(args.opapi_swiglu).is_file():
+        src_p = Path(args.opapi_swiglu)
+        patched_p = src_p.parent / 'libcust_opap2.so'
+        data = src_p.read_bytes().replace(b'libcust_opapi.so', b'libcust_opap2.so')
+        patched_p.write_bytes(data)
+        ctypes.CDLL(str(patched_p), mode=ctypes.RTLD_GLOBAL)
 
     import torch
     import torch_npu

@@ -1,6 +1,20 @@
+#include <dlfcn.h>
 #include <torch/csrc/autograd/custom_function.h>
 #include <torch/library.h>
 #include "pytorch_npu_helper.hpp"
+
+inline void *GetMultiOpApiFuncAddr(const char *apiName)
+{
+    void *addr = dlsym(RTLD_DEFAULT, apiName);
+    if (addr != nullptr) {
+        return addr;
+    }
+    return GetOpApiFuncAddr(apiName);
+}
+
+#undef GET_OP_API_FUNC
+#define GET_OP_API_FUNC(apiName) \
+    reinterpret_cast<GET_OP_API_FUNC_NAME(apiName)>(GetMultiOpApiFuncAddr(GET_OP_API_FUNC_STR(apiName)))
 
 std::vector<at::Tensor> fused_add_rms_norm_dynamic_quant(
     at::Tensor x, at::Tensor residual, at::Tensor gamma, float epsilon)
