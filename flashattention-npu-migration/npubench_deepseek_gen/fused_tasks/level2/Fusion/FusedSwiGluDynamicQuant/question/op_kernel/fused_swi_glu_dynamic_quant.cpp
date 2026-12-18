@@ -98,7 +98,10 @@ extern "C" __global__ __aicore__ void fused_swi_glu_dynamic_quant(
         float absMax = work.GetValue(0);
         float sc = (absMax > 1e-12f) ? (absMax / 127.0f) : 1.0f;
         float invSc = (absMax > 1e-12f) ? (127.0f / absMax) : 0.0f;
-        scaleGm.SetValue(row, sc);
+        work.SetValue(0, sc);
+        PipeBarrier<PIPE_ALL>();
+        DataCopyExtParams scCopyParams{1, sizeof(float), 0, 0, 0};
+        DataCopyPad(scaleGm[row], work, scCopyParams);
 
         Muls(tmpFp32, yFp32, invSc, interDim);
         PipeBarrier<PIPE_V>();

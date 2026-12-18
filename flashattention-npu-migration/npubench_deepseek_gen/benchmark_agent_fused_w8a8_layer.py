@@ -44,6 +44,13 @@ def load_so_module(so_path: str):
 
 
 def run_benchmark_worker(args):
+    import ctypes
+    # Preload both custom libcust_opapi.so with RTLD_GLOBAL before torch_npu so RTLD_DEFAULT
+    # exposes both aclnnFusedAddRmsNormDynamicQuant and aclnnFusedSwiGluDynamicQuant!
+    for opapi_so in [args.opapi_norm, args.opapi_swiglu]:
+        if opapi_so and Path(opapi_so).is_file():
+            ctypes.CDLL(opapi_so, mode=ctypes.RTLD_GLOBAL)
+
     import torch
     import torch_npu
 
@@ -399,6 +406,8 @@ def main():
     parser.add_argument('--worker', action='store_true')
     parser.add_argument('--so-norm', type=str, default='')
     parser.add_argument('--so-swiglu', type=str, default='')
+    parser.add_argument('--opapi-norm', type=str, default='')
+    parser.add_argument('--opapi-swiglu', type=str, default='')
     args = parser.parse_args()
 
     if args.worker:
@@ -469,12 +478,14 @@ def main():
     opp_paths = []
     ld_paths = []
     so_paths = {}
+    opapi_paths = {}
     for op in FUSED_OPS:
         t = task_objs[op]
         lib_path = t.find_custom_lib_path(t.src_path)
         if lib_path:
             opp_paths.append(lib_path)
             ld_paths.append(str(Path(lib_path) / 'op_api' / 'lib'))
+            opapi_paths[op] = str((Path(lib_path) / 'op_api' / 'lib' / 'libcust_opapi.so').resolve())
         so_matches = sorted(Path(t.build_path).glob('kernel_gen_ops.*.so'))
         if not so_matches:
             raise RuntimeError(f'Missing kernel_gen_ops.*.so in {t.build_path}')
@@ -490,6 +501,8 @@ def main():
         '--npubench-dir', str(npubench_dir),
         '--so-norm', so_paths['FusedAddRmsNormDynamicQuant'],
         '--so-swiglu', so_paths['FusedSwiGluDynamicQuant'],
+        '--opapi-norm', opapi_paths.get('FusedAddRmsNormDynamicQuant', ''),
+        '--opapi-swiglu', opapi_paths.get('FusedSwiGluDynamicQuant', ''),
         '--batch', str(args.batch),
         '--seq-kv', str(args.seq_kv),
         '--num-experts', str(args.num_experts),
