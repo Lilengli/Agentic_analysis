@@ -225,8 +225,8 @@ def run_op_worker(args):
         k_lens = [s_kv] * b
 
         # Expert baseline: official npu_sparse_flash_attention on the exact same kv_len=s_kv tokens
-        kv_nope_flat = kv_nope.reshape(b, s_kv, 1, kv_rank).contiguous()
-        kv_rope_flat = kv_rope.reshape(b, s_kv, 1, rope_dim).contiguous()
+        kv_nope_flat = kv_nope.reshape(b, num_blocks_per_seq * block_size, 1, kv_rank)[:, :s_kv].contiguous()
+        kv_rope_flat = kv_rope.reshape(b, num_blocks_per_seq * block_size, 1, rope_dim)[:, :s_kv].contiguous()
         sparse_idx = torch.arange(s_kv, dtype=torch.int32, device=device).reshape(1, 1, 1, s_kv).expand(b, 1, 1, s_kv).contiguous()
         scale = 1.0 / math.sqrt(kv_rank + rope_dim)
         q_nope_4d = q_nope.unsqueeze(1).contiguous()
