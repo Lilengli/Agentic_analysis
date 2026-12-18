@@ -142,7 +142,7 @@ def main() -> int:
             fn()
         torch.npu.synchronize(device)
         dt_us = (time.perf_counter() - t0) * 1e6 / repeat
-        t_tensor = torch.tensor([dt_us], dtype=torch.float64, device=device)
+        t_tensor = torch.tensor([dt_us], dtype=torch.float32, device=device)
         dist.all_reduce(t_tensor, op=dist.ReduceOp.MAX)
         return float(t_tensor.item())
 
