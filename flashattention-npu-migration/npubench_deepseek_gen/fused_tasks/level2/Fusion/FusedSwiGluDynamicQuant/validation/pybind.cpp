@@ -12,9 +12,7 @@ inline void *GetMultiOpApiFuncAddr(const char *apiName)
     return GetOpApiFuncAddr(apiName);
 }
 
-#undef GET_OP_API_FUNC
-#define GET_OP_API_FUNC(apiName) \
-    reinterpret_cast<GET_OP_API_FUNC_NAME(apiName)>(GetMultiOpApiFuncAddr(GET_OP_API_FUNC_STR(apiName)))
+#define GetOpApiFuncAddr GetMultiOpApiFuncAddr
 
 std::vector<at::Tensor> fused_add_rms_norm_dynamic_quant(
     at::Tensor x, at::Tensor residual, at::Tensor gamma, float epsilon)
