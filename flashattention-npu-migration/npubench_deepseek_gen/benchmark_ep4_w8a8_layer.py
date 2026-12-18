@@ -33,22 +33,32 @@ def discover_agent_artifacts(work_dir: Path):
     norm_dir = base / 'FusedAddRmsNormDynamicQuant' / 'sample0'
     swi_dir = base / 'FusedSwiGluDynamicQuant' / 'sample0'
 
-    so_list = list((swi_dir / 'src' / 'validation').glob('kernel_gen_ops*.so'))
+    so_list = sorted(swi_dir.rglob('kernel_gen_ops*.so'))
     if not so_list:
         raise FileNotFoundError(
-            f'Compiled Agent fused .so not found under {swi_dir / "src" / "validation"}. '
+            f'Compiled Agent fused .so not found under {swi_dir}. '
             'Please run benchmark_agent_fused_w8a8_layer.py once first.'
         )
 
-    opapi_norm_list = list(norm_dir.rglob('libcust_opapi.so'))
-    opapi_swi_list = list(swi_dir.rglob('libcust_opapi.so'))
+    opapi_norm_list = sorted(norm_dir.rglob('libcust_opapi.so'))
+    opapi_swi_list = sorted(swi_dir.rglob('libcust_opapi.so'))
     if not opapi_norm_list or not opapi_swi_list:
         raise FileNotFoundError('libcust_opapi.so not found for one or both Agent fused ops.')
 
-    return str(so_list[0]), str(opapi_norm_list[0]), str(opapi_swi_list[0])
+    opapi_norm = opapi_norm_list[0].resolve()
+    opapi_swi = opapi_swi_list[0].resolve()
+    # Custom OPP root is two levels above op_api/lib/libcust_opapi.so (i.e. .../vendors/customize)
+    opp_norm = str(opapi_norm.parent.parent.parent)
+    opp_swi = str(opapi_swi.parent.parent.parent)
+
+    return str(so_list[0].resolve()), str(opapi_norm), str(opapi_swi), [opp_norm, opp_swi]
 
 
-def preload_dual_opapi(opapi_norm: str, opapi_swiglu: str, local_rank: int):
+def preload_dual_opapi(opapi_norm: str, opapi_swiglu: str, opp_paths: list, local_rank: int):
+    # Set ASCEND_CUSTOM_OPP_PATH before importing torch_npu so CANN locates both custom op binaries!
+    existing = os.environ.get('ASCEND_CUSTOM_OPP_PATH', '')
+    os.environ['ASCEND_CUSTOM_OPP_PATH'] = ':'.join(opp_paths) + (':' + existing if existing else '')
+
     # Preload both custom opapi libraries into RTLD_GLOBAL with distinct DT_SONAMEs
     # so RTLD_DEFAULT exposes BOTH aclnnFusedAddRmsNormDynamicQuant and aclnnFusedSwiGluDynamicQuant.
     ctypes.CDLL(opapi_norm, mode=ctypes.RTLD_GLOBAL)
@@ -85,8 +95,8 @@ def main() -> int:
     rank = int(os.environ.get('RANK', '0'))
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
 
-    so_swiglu, opapi_norm, opapi_swiglu = discover_agent_artifacts(Path(args.work_dir))
-    preload_dual_opapi(opapi_norm, opapi_swiglu, local_rank)
+    so_swiglu, opapi_norm, opapi_swiglu, opp_paths = discover_agent_artifacts(Path(args.work_dir))
+    preload_dual_opapi(opapi_norm, opapi_swiglu, opp_paths, local_rank)
 
     import torch
     import torch.distributed as dist
